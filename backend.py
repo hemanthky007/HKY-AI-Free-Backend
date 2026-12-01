@@ -5,7 +5,7 @@ import yfinance as yf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="HKY-AI Live Multi-Market Feed")
+app = FastAPI(title="HKY-AI Live & Historical Feed")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 SYMBOL_MAP = {
@@ -18,27 +18,54 @@ SYMBOL_MAP = {
     "SILVERM": ("SI=F", "SILVER1KG"),
 }
 
-def fetch_price(key: str) -> float:
+def resolve_symbol(key: str):
     clean = key.replace("EQ_", "")
     if clean in SYMBOL_MAP:
-        yf_sym, mode = SYMBOL_MAP[clean]
-    else:
-        yf_sym, mode = f"{clean}.NS", 1.0
+        return SYMBOL_MAP[clean]
+    return f"{clean}.NS", 1.0
 
+def convert_price(val: float, mode, usdinr: float) -> float:
+    if mode == "INR":
+        return round(val * usdinr, 2)
+    if mode == "GOLD10G":
+        return round((val / 31.1035) * 10 * usdinr, 2)
+    if mode == "SILVER1KG":
+        return round((val / 31.1035) * 1000 * usdinr, 2)
+    return round(val, 2)
+
+def fetch_price(key: str) -> float:
+    yf_sym, mode = resolve_symbol(key)
     price = float(yf.Ticker(yf_sym).fast_info["lastPrice"])
-    if mode != 1.0:
-        usdinr = float(yf.Ticker("INR=X").fast_info["lastPrice"])
-        if mode == "INR":
-            price = price * usdinr
-        elif mode == "GOLD10G":
-            price = (price / 31.1035) * 10 * usdinr
-        elif mode == "SILVER1KG":
-            price = (price / 31.1035) * 1000 * usdinr
-    return round(price, 2)
+    if mode == 1.0:
+        return round(price, 2)
+    usdinr = float(yf.Ticker("INR=X").fast_info["lastPrice"])
+    return convert_price(price, mode, usdinr)
 
 @app.get("/health")
 def health():
-    return {"status": "online", "mode": "REAL_MARKET_FEED"}
+    return {"status": "online", "mode": "REAL_LIVE_AND_HISTORY"}
+
+@app.get("/history")
+def get_history(symbol: str = "CRUDEOILM", interval: str = "5m"):
+    """Fetch real intraday historical candles for after-hours study (post 3:30 PM / 11:30 PM)."""
+    try:
+        yf_sym, mode = resolve_symbol(symbol)
+        valid_iv = interval if interval in ["1m", "2m", "5m", "15m", "1h"] else "5m"
+        period = "1d" if valid_iv in ["1m", "2m"] else "5d"
+        df = yf.Ticker(yf_sym).history(period=period, interval=valid_iv)
+        usdinr = float(yf.Ticker("INR=X").fast_info["lastPrice"]) if mode != 1.0 else 1.0
+        candles = []
+        for idx, row in df.tail(100).iterrows():
+            candles.append({
+                "time": int(idx.timestamp()),
+                "open": convert_price(float(row["Open"]), mode, usdinr),
+                "high": convert_price(float(row["High"]), mode, usdinr),
+                "low": convert_price(float(row["Low"]), mode, usdinr),
+                "close": convert_price(float(row["Close"]), mode, usdinr),
+            })
+        return {"symbol": symbol, "candles": candles}
+    except Exception as e:
+        return {"symbol": symbol, "candles": [], "error": str(e)}
 
 @app.websocket("/ws/live")
 async def live_stream(websocket: WebSocket):

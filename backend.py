@@ -1,12 +1,15 @@
 import time
 import json
 import asyncio
+from datetime import datetime, timezone, timedelta
 import yfinance as yf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(title="HKY-AI Live & Historical Feed")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM"}
 
 SYMBOL_MAP = {
     "NIFTY": ("^NSEI", 1.0),
@@ -17,6 +20,26 @@ SYMBOL_MAP = {
     "GOLDM": ("GC=F", "GOLD10G"),
     "SILVERM": ("SI=F", "SILVER1KG"),
 }
+
+def get_ist_now():
+    return datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+
+def check_market_open(symbol: str):
+    ist = get_ist_now()
+    if ist.weekday() >= 5:
+        return False, "WEEKEND CLOSED"
+    mins = ist.hour * 60 + ist.minute
+    clean = symbol.replace("EQ_", "")
+    if clean in MCX_SYMBOLS:
+        # MCX Non-Agri Winter Hours: 9:00 AM to 11:55 PM IST
+        if 9 * 60 <= mins <= 23 * 60 + 55:
+            return True, "MCX LIVE"
+        return False, "MCX CLOSED (9:00 AM – 11:55 PM IST)"
+    else:
+        # NSE Equity & F&O Hours: 9:15 AM to 3:30 PM IST
+        if 9 * 60 + 15 <= mins <= 15 * 60 + 30:
+            return True, "NSE LIVE"
+        return False, "NSE CLOSED (9:15 AM – 3:30 PM IST)"
 
 def resolve_symbol(key: str):
     clean = key.replace("EQ_", "")
@@ -43,11 +66,11 @@ def fetch_price(key: str) -> float:
 
 @app.get("/health")
 def health():
-    return {"status": "online", "mode": "REAL_LIVE_AND_HISTORY"}
+    ist = get_ist_now()
+    return {"status": "online", "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST")}
 
 @app.get("/history")
 def get_history(symbol: str = "CRUDEOILM", interval: str = "5m"):
-    """Fetch real intraday historical candles for after-hours study (post 3:30 PM / 11:30 PM)."""
     try:
         yf_sym, mode = resolve_symbol(symbol)
         valid_iv = interval if interval in ["1m", "2m", "5m", "15m", "1h"] else "5m"
@@ -63,7 +86,8 @@ def get_history(symbol: str = "CRUDEOILM", interval: str = "5m"):
                 "low": convert_price(float(row["Low"]), mode, usdinr),
                 "close": convert_price(float(row["Close"]), mode, usdinr),
             })
-        return {"symbol": symbol, "candles": candles}
+        is_open, status_msg = check_market_open(symbol)
+        return {"symbol": symbol, "market_open": is_open, "status": status_msg, "candles": candles}
     except Exception as e:
         return {"symbol": symbol, "candles": [], "error": str(e)}
 
@@ -85,6 +109,12 @@ async def live_stream(websocket: WebSocket):
     listener = asyncio.create_task(listen_client())
     try:
         while True:
+            is_open, status_msg = check_market_open(state["symbol"])
+            if not is_open:
+                await websocket.send_json({"market_closed": True, "status": status_msg, "symbol": state["symbol"]})
+                await asyncio.sleep(10)
+                continue
+
             try:
                 ltp = await asyncio.to_thread(fetch_price, state["symbol"])
                 now = int(time.time())

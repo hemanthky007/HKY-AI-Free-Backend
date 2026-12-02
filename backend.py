@@ -12,11 +12,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="HKY-AI Prestige — Automated Trading Backend")
+app = FastAPI(title="HKY-AI Prestige — Segmented Multi-Market Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
-MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM"}
+MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM", "COPPERM", "ALUMINI"}
 
 NSE_FNO_UNIVERSE = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BEL", "HAL",
@@ -26,7 +26,8 @@ NSE_FNO_UNIVERSE = [
     "COFORGE", "TECHM", "ASIANPAINT", "TITAN", "BAJFINANCE", "IRFC", "SWIGGY", "ZOMATO"
 ]
 
-BG_BASE_INDICES = ["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOILM", "GOLDM", "SILVERM", "NATGASMINI"]
+BG_BASE_INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"]
+BG_MCX_LIST = ["CRUDEOILM", "GOLDM", "SILVERM", "NATGASMINI", "COPPERM", "ALUMINI"]
 
 SYMBOL_MAP = {
     "NIFTY": ("^NSEI", 1.0),
@@ -36,12 +37,16 @@ SYMBOL_MAP = {
     "NATGASMINI": ("NG=F", "INR"),
     "GOLDM": ("GC=F", "GOLD10G"),
     "SILVERM": ("SI=F", "SILVER1KG"),
+    "COPPERM": ("HG=F", "COPPER1KG"),
+    "ALUMINI": ("ALI=F", "ALUM1KG"),
 }
 
 TG_CONFIG = {
     "token": os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
     "chat_id": os.getenv("TELEGRAM_CHAT_ID", "").strip(),
-    "min_score": int(os.getenv("MIN_CONFLUENCE_SCORE", "80")),
+    "min_score": int(os.getenv("MIN_CONFLUENCE_SCORE", "78")),
+    "mcx_min_score": int(os.getenv("MCX_CONFLUENCE_SCORE", "72")),
+    "mcx_after_close_only": True,
 }
 
 GROWW_CONFIG = {
@@ -59,14 +64,25 @@ LAST_SIGNAL_TS = {}
 SERVER_POSITIONS = {}
 LATEST_METRICS = {}
 
-class TelegramPayload(BaseModel):
+class ConfigPayload(BaseModel):
     token: str = ""
     chat_id: str = ""
-    min_score: int = 80
+    min_score: int = 78
+    mcx_min_score: int = 72
+    mcx_after_close_only: bool = True
     groww_token: str = ""
 
 def get_ist_now():
     return datetime.now(IST)
+
+def is_mcx_evening_window(ist_dt: datetime) -> bool:
+    """Strictly True only after NSE/BSE market close (15:30 IST) until 23:35 IST on weekdays."""
+    if ist_dt.weekday() >= 5:
+        return False
+    mins = ist_dt.hour * 60 + ist_dt.minute
+    if TG_CONFIG["mcx_after_close_only"]:
+        return (15 * 60 + 30) <= mins <= (23 * 60 + 35)
+    return (9 * 60) <= mins <= (23 * 60 + 35)
 
 def get_active_expiry(underlying: str, ref_dt: datetime) -> str:
     if underlying == "BANKNIFTY":
@@ -191,6 +207,8 @@ def format_display_name(key: str) -> str:
     opt = parse_option_key(key)
     if opt:
         return f"{opt['underlying']} {int(opt['strike'])} {opt['opt_type']} ({opt['expiry']})"
+    if key in MCX_SYMBOLS:
+        return f"MCX: {key}"
     return key.replace("EQ_", "NSE: ")
 
 def to_groww_symbol(opt_meta: dict) -> str:
@@ -268,14 +286,8 @@ def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 def compute_model_iv(spot: float, strike: float, dte_days: float, underlying: str, vix_pct: float) -> float:
-    """Calibrated NSE weekly/monthly term-structure IV without over-inflating Put premiums."""
     base_vix = (vix_pct / 100.0) * (1.05 if underlying == "BANKNIFTY" else 1.0)
-    if dte_days <= 2.0:
-        term_factor = 1.05
-    elif dte_days <= 10.0:
-        term_factor = 0.86   # Weekly options trade ~86% of 30-day VIX (~13.8% IV)
-    else:
-        term_factor = 0.94
+    term_factor = 1.05 if dte_days <= 2.0 else (0.86 if dte_days <= 10.0 else 0.94)
     moneyness = (strike - spot) / max(spot, 1.0)
     smile_factor = max(0.88, min(1.25, 1.0 - 0.25 * moneyness + 2.2 * (moneyness ** 2)))
     return max(0.08, min(1.30, base_vix * term_factor * smile_factor))
@@ -319,8 +331,8 @@ def check_market_open(symbol: str):
     clean = opt["underlying"] if opt else symbol.replace("EQ_", "")
     is_mcx = clean in MCX_SYMBOLS
     if is_within_session(ist, is_mcx):
-        return True, ("MCX LIVE (09:00–23:55 IST)" if is_mcx else "NSE/BSE F&O LIVE (09:15–15:30 IST)")
-    return False, ("MCX CLOSED (09:00–23:55 IST)" if is_mcx else "NSE/BSE F&O CLOSED (09:15–15:30 IST)")
+        return True, ("MCX LIVE (09:00–23:55 IST)" if is_mcx else "NSE/BSE LIVE (09:15–15:30 IST)")
+    return False, ("MCX CLOSED" if is_mcx else "NSE/BSE CLOSED")
 
 def resolve_symbol(key: str):
     opt = parse_option_key(key)
@@ -336,6 +348,10 @@ def convert_price(val: float, mode, usdinr: float) -> float:
         return round((val / 31.1035) * 10 * usdinr, 2)
     if mode == "SILVER1KG":
         return round((val / 31.1035) * 1000 * usdinr, 2)
+    if mode == "COPPER1KG":
+        return round(val * 2.20462 * usdinr, 2)
+    if mode == "ALUM1KG":
+        return round((val / 1000.0) * usdinr, 2)
     return round(val, 2)
 
 def fetch_single_ltp(key: str, usdinr: float) -> float:
@@ -393,7 +409,7 @@ def seed_symbol_history_sync(sym: str):
         vix_pct = fetch_live_india_vix() if opt_meta else 15.8
 
         candles = []
-        for idx, row in df.tail(35).iterrows():
+        for idx, row in df.tail(40).iterrows():
             ist_dt = idx.astimezone(IST)
             raw_c = {
                 "time": int(idx.timestamp()),
@@ -408,7 +424,7 @@ def seed_symbol_history_sync(sym: str):
     except Exception:
         pass
 
-def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
+def neural_inference(hist: list, ltp: float, is_opt: bool, is_mcx: bool = False) -> dict:
     closes = [c["close"] for c in hist]
     ema9 = round(compute_ema(closes[-9:], 9), 2)
     ema21 = round(compute_ema(closes[-21:], 21), 2)
@@ -427,13 +443,14 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
     lower_wick = min(last_b["open"], last_b["close"]) - last_b["low"]
     upper_wick = last_b["high"] - max(last_b["open"], last_b["close"])
 
-    min_atr_pct = 0.60 if is_opt else 0.09
-    volatility_ok = atr_pct >= min_atr_pct and atr_ratio >= 0.85
+    # Dedicated volatility calibration for MCX evening session vs NSE/BSE
+    min_atr_pct = 0.55 if is_opt else (0.04 if is_mcx else 0.08)
+    volatility_ok = atr_pct >= min_atr_pct and atr_ratio >= 0.80
 
     pattern = "EMA9/21 Momentum Breakout"
-    if lower_wick > abs(body) * 1.45 and body >= 0:
+    if lower_wick > abs(body) * 1.4 and body >= 0:
         pattern = "Bullish Hammer @ Demand"
-    elif upper_wick > abs(body) * 1.45 and body <= 0:
+    elif upper_wick > abs(body) * 1.4 and body <= 0:
         pattern = "Shooting Star @ Supply"
     elif last_b["close"] > last_b["open"] and prev_b["close"] < prev_b["open"] and last_b["close"] >= prev_b["open"]:
         pattern = "Bullish Engulfing"
@@ -444,7 +461,7 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
         (0.24 if last_b["close"] > ema9 else 0.0)
         + (0.18 if ema9 >= ema21 else 0.0)
         + (0.14 if last_b["close"] >= vwap else 0.0)
-        + (0.22 if (53 <= rsi14 <= 68 and rsi14 >= rsi_prev) else 0.0)
+        + (0.22 if (50 <= rsi14 <= 70 and rsi14 >= rsi_prev - 0.5) else 0.0)
         + (0.14 if volatility_ok else 0.0)
         + (0.08 * max(0.0, min(1.0, body / rng)))
     )
@@ -452,7 +469,7 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
         (0.24 if last_b["close"] < ema9 else 0.0)
         + (0.18 if ema9 <= ema21 else 0.0)
         + (0.14 if last_b["close"] <= vwap else 0.0)
-        + (0.22 if (32 <= rsi14 <= 47 and rsi14 <= rsi_prev) else 0.0)
+        + (0.22 if (30 <= rsi14 <= 50 and rsi14 <= rsi_prev + 0.5) else 0.0)
         + (0.14 if volatility_ok else 0.0)
         + (0.08 * max(0.0, min(1.0, -body / rng)))
     )
@@ -476,8 +493,12 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
         "tgt_dist": round(atr14 * 2.2, 2),
     }
 
-def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
-    bucket = now_sec - (now_sec % 180)
+def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int, ist_now: datetime):
+    is_mcx = sym in MCX_SYMBOLS
+    is_opt = sym.startswith("OPT|")
+    # 2-minute bars (120s) for MCX evening session; 3-minute bars (180s) for NSE/BSE
+    bar_sec = 120 if is_mcx else 180
+    bucket = now_sec - (now_sec % bar_sec)
     prev_c = CANDLE_BUFFERS.get(sym)
     signal = None
 
@@ -489,15 +510,24 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
                 hist.pop(0)
 
             if len(hist) >= 16:
-                is_opt = sym.startswith("OPT|")
-                nn = neural_inference(hist, ltp, is_opt)
+                nn = neural_inference(hist, ltp, is_opt, is_mcx)
                 LATEST_METRICS[sym] = nn
 
-                cooldown_ok = (now_sec - LAST_SIGNAL_TS.get(sym, 0)) >= 900
+                # Strictly block MCX signals before 15:30 IST (NSE/BSE closure)
+                if is_mcx and not is_mcx_evening_window(ist_now):
+                    candle = {"symbol": sym, "time": bucket, "open": ltp, "high": ltp, "low": ltp, "close": ltp}
+                    CANDLE_BUFFERS[sym] = candle
+                    return candle, None
+
+                threshold = TG_CONFIG["mcx_min_score"] if is_mcx else TG_CONFIG["min_score"]
+                cooldown_sec = 600 if is_mcx else 900
+                cooldown_ok = (now_sec - LAST_SIGNAL_TS.get(sym, 0)) >= cooldown_sec
+
                 if cooldown_ok and nn["volatility_ok"]:
-                    if nn["bull_score"] >= TG_CONFIG["min_score"] and nn["body"] > 0:
+                    if nn["bull_score"] >= threshold and nn["body"] > 0:
                         signal = {
                             "symbol": sym,
+                            "segment": "MCX" if is_mcx else ("FNO" if is_opt else "EQ"),
                             "name": format_display_name(sym),
                             "action": "BUY",
                             "price": ltp,
@@ -510,9 +540,10 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
                             "time": bucket,
                         }
                         LAST_SIGNAL_TS[sym] = now_sec
-                    elif nn["bear_score"] >= TG_CONFIG["min_score"] and nn["body"] < 0 and not is_opt:
+                    elif nn["bear_score"] >= threshold and nn["body"] < 0 and not is_opt:
                         signal = {
                             "symbol": sym,
+                            "segment": "MCX" if is_mcx else "EQ",
                             "name": format_display_name(sym),
                             "action": "SHORT",
                             "price": ltp,
@@ -547,11 +578,14 @@ async def manage_server_positions(prices: dict, signals: list):
         if sym in SERVER_POSITIONS:
             continue
         is_mcx = sym in MCX_SYMBOLS
-        if (is_mcx and cur_min >= 23 * 60 + 35) or (not is_mcx and cur_min >= 15 * 60 + 10):
+        if is_mcx and not is_mcx_evening_window(ist):
+            continue
+        if (not is_mcx) and cur_min >= 15 * 60 + 10:
             continue
 
         SERVER_POSITIONS[sym] = {
             "symbol": sym,
+            "segment": sig.get("segment", "MCX" if is_mcx else "EQ"),
             "name": sig["name"],
             "action": sig["action"],
             "entry": sig["price"],
@@ -561,8 +595,9 @@ async def manage_server_positions(prices: dict, signals: list):
             "atr": sig["atr"],
             "trails": 0,
         }
+        tag = "🪙 MCX EVENING" if is_mcx else ("⚡ F&O" if sym.startswith("OPT|") else "📈 EQUITY")
         msg = (
-            f"🚀 <b>HKY-AI SIGNAL ({sig['score']}% CONFLUENCE)</b>\n"
+            f"🚀 <b>{tag} SIGNAL ({sig['score']}% CONFLUENCE)</b>\n"
             f"📌 <b>{sig['name']}</b>\n"
             f"⚡ Action: <b>{sig['action']}</b> @ <b>₹{sig['price']}</b>\n"
             f"🎯 Target: <b>₹{sig['target']}</b> | SL: <b>₹{sig['sl']}</b>\n"
@@ -577,7 +612,6 @@ async def manage_server_positions(prices: dict, signals: list):
         is_short = pos["action"] == "SHORT"
         ltp = prices.get(sym, pos["entry"])
 
-        # Bulletproof Pre-Close Exit (No upper cutoff trap: any open position >= 15:15 IST or from prior day exits immediately)
         nse_past_close = (not is_mcx) and (cur_min >= 15 * 60 + 15 or pos.get("entry_date") != today_str)
         mcx_past_close = is_mcx and (cur_min >= 23 * 60 + 40 or pos.get("entry_date") != today_str)
 
@@ -586,7 +620,7 @@ async def manage_server_positions(prices: dict, signals: list):
             del SERVER_POSITIONS[sym]
             LAST_SIGNAL_TS[sym] = int(time.time())
             await notify_telegram(
-                f"🛡️ <b>PRE-CLOSE AUTO-EXIT</b>\n"
+                f"🛡️ <b>PRE-CLOSE AUTO-EXIT ({'MCX 23:40' if is_mcx else 'NSE 15:15'})</b>\n"
                 f"📌 <b>{pos['name']}</b>\n"
                 f"💵 Entry: ₹{pos['entry']} → Exit: <b>₹{ltp}</b> ({'+' if pts >= 0 else ''}{pts} pts)\n"
                 f"🕒 {time_str}"
@@ -629,13 +663,13 @@ async def run_scan_cycle(active_sym: str = ""):
     base_targets = list(
         dict.fromkeys(
             BG_BASE_INDICES
+            + BG_MCX_LIST
             + dynamic_eq_keys
             + ([active_sym] if active_sym and not active_sym.startswith("OPT|") else [])
         )
     )
     open_bases = [s for s in base_targets if check_market_open(s)[0]]
 
-    # Always ensure any lingering SERVER_POSITIONS past 3:15 PM / 11:40 PM are squared off even if market closed
     if not open_bases:
         if SERVER_POSITIONS:
             await manage_server_positions({}, [])
@@ -659,7 +693,7 @@ async def run_scan_cycle(active_sym: str = ""):
         prices[sym] = res
         if len(OHLC_HISTORY.get(sym, [])) < 16:
             await asyncio.to_thread(seed_symbol_history_sync, sym)
-        candle, sig = evaluate_atr_confluence(sym, res, now_sec)
+        candle, sig = evaluate_atr_confluence(sym, res, now_sec, ist_now)
         candles[sym] = candle
         if sig and sym not in {"NIFTY", "BANKNIFTY", "SENSEX"}:
             signals.append(sig)
@@ -690,7 +724,7 @@ async def run_scan_cycle(active_sym: str = ""):
             opt_ltp = black76_option_price(spot_ltp, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"], vix_pct)
 
         prices[opt_key] = opt_ltp
-        opt_candle, opt_sig = evaluate_atr_confluence(opt_key, opt_ltp, now_sec)
+        opt_candle, opt_sig = evaluate_atr_confluence(opt_key, opt_ltp, now_sec, ist_now)
         candles[opt_key] = opt_candle
         if opt_sig:
             signals.append(opt_sig)
@@ -701,6 +735,7 @@ async def run_scan_cycle(active_sym: str = ""):
         "time": now_sec,
         "vix": vix_pct,
         "feed_source": feed_source,
+        "mcx_window_active": is_mcx_evening_window(ist_now),
         "atm_options": opt_list[:6],
         "movers": movers_list,
         "prices": prices,
@@ -727,29 +762,34 @@ def health():
     ist = get_ist_now()
     return {
         "status": "online",
-        "mode": "HKY_AI_PRESTIGE_CLEAN",
+        "mode": "HKY_AI_SEGMENTED_TERMINAL",
+        "mcx_evening_window_active": is_mcx_evening_window(ist),
         "india_vix": VIX_CACHE["value"],
         "telegram_configured": bool(TG_CONFIG["token"] and TG_CONFIG["chat_id"]),
         "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
     }
 
 @app.post("/telegram/test")
-async def test_telegram(cfg: TelegramPayload):
+async def test_telegram(cfg: ConfigPayload):
     if cfg.token.strip():
         TG_CONFIG["token"] = cfg.token.strip()
     if cfg.chat_id.strip():
         TG_CONFIG["chat_id"] = cfg.chat_id.strip()
     if cfg.min_score:
         TG_CONFIG["min_score"] = max(50, min(95, cfg.min_score))
+    if cfg.mcx_min_score:
+        TG_CONFIG["mcx_min_score"] = max(50, min(95, cfg.mcx_min_score))
+    TG_CONFIG["mcx_after_close_only"] = bool(cfg.mcx_after_close_only)
     if cfg.groww_token.strip():
         GROWW_CONFIG["access_token"] = cfg.groww_token.strip()
 
-    ist_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+    ist = get_ist_now()
+    ist_str = ist.strftime("%d %b %Y, %I:%M %p IST")
     res = await asyncio.to_thread(
         send_telegram_sync,
         f"✅ <b>HKY-AI Prestige Connected</b>\n"
-        f"🎯 Confluence Threshold: <b>{TG_CONFIG['min_score']}%</b>\n"
-        f"🛡️ Pre-Close Square-Off: <b>15:15 IST (NSE) / 23:40 IST (MCX)</b>\n"
+        f"⚡ F&O / Equity Threshold: <b>{TG_CONFIG['min_score']}%</b> (Exit 15:15 IST)\n"
+        f"🪙 MCX Evening Threshold: <b>{TG_CONFIG['mcx_min_score']}%</b> (Active 15:30–23:35 IST)\n"
         f"🕒 {ist_str}"
     )
     return res
@@ -783,7 +823,7 @@ def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25650|CE", interval: str = "5
 
         if len(candles) >= 16:
             OHLC_HISTORY[symbol] = candles[-50:]
-            LATEST_METRICS[symbol] = neural_inference(candles[-30:], candles[-1]["close"], bool(opt_meta))
+            LATEST_METRICS[symbol] = neural_inference(candles[-30:], candles[-1]["close"], bool(opt_meta), is_mcx)
 
         is_open, status_msg = check_market_open(symbol)
         return {
@@ -823,6 +863,10 @@ async def live_stream(websocket: WebSocket):
                         TG_CONFIG["chat_id"] = str(tg["chat_id"]).strip()
                     if tg.get("min_score"):
                         TG_CONFIG["min_score"] = int(tg["min_score"])
+                    if tg.get("mcx_min_score"):
+                        TG_CONFIG["mcx_min_score"] = int(tg["mcx_min_score"])
+                    if "mcx_after_close_only" in tg:
+                        TG_CONFIG["mcx_after_close_only"] = bool(tg["mcx_after_close_only"])
                     if tg.get("groww_token"):
                         GROWW_CONFIG["access_token"] = str(tg["groww_token"]).strip()
         except Exception:
@@ -846,6 +890,7 @@ async def live_stream(websocket: WebSocket):
                     "time": batch["time"],
                     "vix": batch["vix"],
                     "feed_source": batch["feed_source"],
+                    "mcx_window_active": batch["mcx_window_active"],
                     "atm_options": batch["atm_options"],
                     "movers": batch["movers"],
                     "prices": batch["prices"],

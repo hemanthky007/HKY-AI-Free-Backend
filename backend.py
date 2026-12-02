@@ -12,13 +12,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="HKY-AI Neural Apex — Dynamic Movers & Option Engine")
+app = FastAPI(title="HKY-AI Prestige — Automated Trading Backend")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM"}
 
-# 36 Liquid NSE F&O Stocks scanned dynamically for Top Intraday Movers
 NSE_FNO_UNIVERSE = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BEL", "HAL",
     "RVNL", "ADANIPORTS", "ADANIENT", "BAJAJ-AUTO", "M&M", "TATAMOTORS", "LT",
@@ -50,7 +49,6 @@ GROWW_CONFIG = {
 }
 
 VIX_CACHE = {"value": 15.8, "updated_at": 0.0}
-SPOT_MOVE_CACHE = {}
 NSE_CHAIN_CACHE = {}
 MOVERS_CACHE = {"updated_at": 0.0, "list": [], "top_keys": ["EQ_BEL", "EQ_TCS", "EQ_ADANIPORTS", "EQ_RELIANCE"]}
 CUSTOM_WATCHED_OPTIONS = set()
@@ -71,21 +69,15 @@ def get_ist_now():
     return datetime.now(IST)
 
 def get_active_expiry(underlying: str, ref_dt: datetime) -> str:
-    """Automatically computes the active weekly/monthly expiry date string (e.g. '03 DEC 26')."""
     if underlying == "BANKNIFTY":
-        # Monthly last Tuesday of Dec 2026
         return "29 DEC 26" if ref_dt.date() <= datetime(2026, 12, 29).date() else "26 JAN 27"
-
-    # SENSEX expires Thursdays (weekday 3); NIFTY expires Tuesdays (weekday 1)
     target_wd = 3 if underlying == "SENSEX" else 1
     days_ahead = (target_wd - ref_dt.weekday()) % 7
     if days_ahead == 0 and (ref_dt.hour > 15 or (ref_dt.hour == 15 and ref_dt.minute >= 30)):
         days_ahead = 7
-    exp_dt = ref_dt + timedelta(days=days_ahead)
-    return exp_dt.strftime("%d %b %y").upper()
+    return (ref_dt + timedelta(days=days_ahead)).strftime("%d %b %y").upper()
 
 def build_dynamic_atm_options(prices: dict, ist_now: datetime) -> list:
-    """Auto-rotates live ATM CE & PE contracts based on real-time NIFTY, SENSEX & BANKNIFTY spots."""
     nifty_spot = prices.get("NIFTY", 25650.0)
     sensex_spot = prices.get("SENSEX", 83500.0)
     bnf_spot = prices.get("BANKNIFTY", 63800.0)
@@ -122,7 +114,6 @@ def fetch_live_india_vix() -> float:
     return VIX_CACHE["value"]
 
 def scan_top_market_movers_sync() -> list:
-    """Batch-scans the 36-stock NSE F&O universe and ranks Top Gainers & Losers by live Chg%."""
     now = time.time()
     if MOVERS_CACHE["list"] and (now - MOVERS_CACHE["updated_at"] < 25):
         return MOVERS_CACHE["list"]
@@ -276,22 +267,27 @@ def days_to_expiry(expiry_str: str, ref_dt: datetime) -> float:
 def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
-def compute_model_iv(spot: float, strike: float, dte_days: float, underlying: str, vix_pct: float, intraday_shock: float = 0.0) -> float:
-    base_vix = (vix_pct / 100.0) * (1.06 if underlying == "BANKNIFTY" else 1.0)
-    term_factor = 1.18 if dte_days <= 2.5 else (0.96 if dte_days <= 10 else 1.0)
-    shock_boost = 1.0 + min(0.65, intraday_shock * 18.0)
+def compute_model_iv(spot: float, strike: float, dte_days: float, underlying: str, vix_pct: float) -> float:
+    """Calibrated NSE weekly/monthly term-structure IV without over-inflating Put premiums."""
+    base_vix = (vix_pct / 100.0) * (1.05 if underlying == "BANKNIFTY" else 1.0)
+    if dte_days <= 2.0:
+        term_factor = 1.05
+    elif dte_days <= 10.0:
+        term_factor = 0.86   # Weekly options trade ~86% of 30-day VIX (~13.8% IV)
+    else:
+        term_factor = 0.94
     moneyness = (strike - spot) / max(spot, 1.0)
-    smile_factor = max(0.85, min(1.40, 1.0 - 0.35 * moneyness + 3.2 * (moneyness ** 2)))
-    return max(0.08, min(1.50, base_vix * term_factor * shock_boost * smile_factor))
+    smile_factor = max(0.88, min(1.25, 1.0 - 0.25 * moneyness + 2.2 * (moneyness ** 2)))
+    return max(0.08, min(1.30, base_vix * term_factor * smile_factor))
 
-def black76_option_price(spot: float, strike: float, opt_type: str, dte_days: float, underlying: str, vix_pct: float = 15.8, intraday_shock: float = 0.0) -> float:
+def black76_option_price(spot: float, strike: float, opt_type: str, dte_days: float, underlying: str, vix_pct: float = 15.8) -> float:
     if spot <= 0 or strike <= 0:
         return 10.0
     T = max(dte_days, 0.08) / 365.0
     r = 0.065
     q = 0.011 if underlying in ("NIFTY", "SENSEX") else 0.008
     F = spot * math.exp((r - q) * T)
-    iv = compute_model_iv(F, strike, dte_days, underlying, vix_pct, intraday_shock)
+    iv = compute_model_iv(F, strike, dte_days, underlying, vix_pct)
     vol_sqrt_t = iv * math.sqrt(T)
     d1 = (math.log(F / strike) + 0.5 * iv * iv * T) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
@@ -299,13 +295,13 @@ def black76_option_price(spot: float, strike: float, opt_type: str, dte_days: fl
     val = discount * (F * norm_cdf(d1) - strike * norm_cdf(d2)) if opt_type == "CE" else discount * (strike * norm_cdf(-d2) - F * norm_cdf(-d1))
     return round(max(val, 1.0), 2)
 
-def spot_candle_to_option_candle(spot_c: dict, opt_meta: dict, ref_dt: datetime, vix_pct: float, shock: float) -> dict:
+def spot_candle_to_option_candle(spot_c: dict, opt_meta: dict, ref_dt: datetime, vix_pct: float) -> dict:
     dte = days_to_expiry(opt_meta["expiry"], ref_dt)
     k, t, u = opt_meta["strike"], opt_meta["opt_type"], opt_meta["underlying"]
-    o_opt = black76_option_price(spot_c["open"], k, t, dte, u, vix_pct, shock)
-    c_opt = black76_option_price(spot_c["close"], k, t, dte, u, vix_pct, shock)
-    h_opt = black76_option_price(spot_c["high"], k, t, dte, u, vix_pct, shock)
-    l_opt = black76_option_price(spot_c["low"], k, t, dte, u, vix_pct, shock)
+    o_opt = black76_option_price(spot_c["open"], k, t, dte, u, vix_pct)
+    c_opt = black76_option_price(spot_c["close"], k, t, dte, u, vix_pct)
+    h_opt = black76_option_price(spot_c["high"], k, t, dte, u, vix_pct)
+    l_opt = black76_option_price(spot_c["low"], k, t, dte, u, vix_pct)
     pts = [o_opt, c_opt, h_opt, l_opt]
     return {"time": spot_c["time"], "open": o_opt, "high": round(max(pts), 2), "low": round(min(pts), 2), "close": c_opt}
 
@@ -344,16 +340,11 @@ def convert_price(val: float, mode, usdinr: float) -> float:
 
 def fetch_single_ltp(key: str, usdinr: float) -> float:
     yf_sym, mode = resolve_symbol(key)
-    fi = yf.Ticker(yf_sym).fast_info
-    price = float(fi["lastPrice"])
-    prev_close = float(fi.get("previousClose") or price)
-    if prev_close > 0:
-        SPOT_MOVE_CACHE[key] = abs(price - prev_close) / prev_close
+    price = float(yf.Ticker(yf_sym).fast_info["lastPrice"])
     if mode == 1.0:
         return round(price, 2)
     return convert_price(price, mode, usdinr)
 
-# --- Neural Multi-Layer Perceptron (MLP) Quantitative Confluence Engine ---
 def compute_ema(values, period: int) -> float:
     if not values:
         return 0.0
@@ -400,7 +391,6 @@ def seed_symbol_history_sync(sym: str):
             return
         usdinr = float(yf.Ticker("INR=X").fast_info["lastPrice"]) if mode != 1.0 else 1.0
         vix_pct = fetch_live_india_vix() if opt_meta else 15.8
-        shock = SPOT_MOVE_CACHE.get(opt_meta["underlying"], 0.012) if opt_meta else 0.0
 
         candles = []
         for idx, row in df.tail(35).iterrows():
@@ -412,18 +402,13 @@ def seed_symbol_history_sync(sym: str):
                 "low": convert_price(float(row["Low"]), mode, usdinr),
                 "close": convert_price(float(row["Close"]), mode, usdinr),
             }
-            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct, shock) if opt_meta else raw_c)
+            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct) if opt_meta else raw_c)
         if candles:
             OHLC_HISTORY[sym] = candles
     except Exception:
         pass
 
 def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
-    """
-    6-Feature Neural Confluence Network:
-    Inputs: [EMA Trend Vector, Session VWAP Alignment, Wilder RSI(14) + Slope,
-             Relative ATR Expansion, Price Action Wick/Body Ratio, Momentum Acceleration]
-    """
     closes = [c["close"] for c in hist]
     ema9 = round(compute_ema(closes[-9:], 9), 2)
     ema21 = round(compute_ema(closes[-21:], 21), 2)
@@ -433,8 +418,6 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
     atr_baseline = compute_atr(hist[:-3], 14) if len(hist) > 18 else atr14
     atr_ratio = round(atr14 / max(atr_baseline, 0.01), 2)
     atr_pct = round((atr14 / max(ltp, 1.0)) * 100.0, 2)
-
-    # Session VWAP proxy
     vwap = sum((c["high"] + c["low"] + c["close"]) / 3.0 for c in hist[-20:]) / min(20, len(hist))
 
     last_b = hist[-1]
@@ -447,17 +430,16 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
     min_atr_pct = 0.60 if is_opt else 0.09
     volatility_ok = atr_pct >= min_atr_pct and atr_ratio >= 0.85
 
-    pattern = "Neural EMA9/21 Breakout"
+    pattern = "EMA9/21 Momentum Breakout"
     if lower_wick > abs(body) * 1.45 and body >= 0:
-        pattern = "Neural Hammer @ Demand"
+        pattern = "Bullish Hammer @ Demand"
     elif upper_wick > abs(body) * 1.45 and body <= 0:
         pattern = "Shooting Star @ Supply"
     elif last_b["close"] > last_b["open"] and prev_b["close"] < prev_b["open"] and last_b["close"] >= prev_b["open"]:
-        pattern = "Bullish Engulfing Surge"
+        pattern = "Bullish Engulfing"
     elif last_b["close"] < last_b["open"] and prev_b["close"] > prev_b["open"] and last_b["close"] <= prev_b["open"]:
-        pattern = "Bearish Engulfing Drop"
+        pattern = "Bearish Engulfing"
 
-    # Weighted Neural Feature Vector (Bullish vs Bearish)
     bull_w = (
         (0.24 if last_b["close"] > ema9 else 0.0)
         + (0.18 if ema9 >= ema21 else 0.0)
@@ -477,23 +459,16 @@ def neural_inference(hist: list, ltp: float, is_opt: bool) -> dict:
 
     bull_score = min(99, int(round(bull_w * 100)))
     bear_score = min(99, int(round(bear_w * 100)))
-    best_score = max(bull_score, bear_score)
-    direction = "BUY" if bull_score >= bear_score else "SHORT"
-    regime = "SIDEWAYS CHOP" if not volatility_ok else ("TREND SURGE" if atr_ratio >= 1.15 else "ACTIVE MOMENTUM")
 
     return {
         "atr": atr14,
         "atr_pct": atr_pct,
-        "atr_ratio": atr_ratio,
         "rsi": rsi14,
         "ema9": ema9,
         "ema21": ema21,
-        "vwap": round(vwap, 2),
-        "score": best_score,
+        "score": max(bull_score, bear_score),
         "bull_score": bull_score,
         "bear_score": bear_score,
-        "direction": direction,
-        "regime": regime,
         "volatility_ok": volatility_ok,
         "pattern": pattern,
         "body": body,
@@ -521,37 +496,31 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
                 cooldown_ok = (now_sec - LAST_SIGNAL_TS.get(sym, 0)) >= 900
                 if cooldown_ok and nn["volatility_ok"]:
                     if nn["bull_score"] >= TG_CONFIG["min_score"] and nn["body"] > 0:
-                        atr_sl = round(max(1.0, ltp - nn["sl_dist"]), 2)
-                        atr_tgt = round(ltp + nn["tgt_dist"], 2)
                         signal = {
                             "symbol": sym,
                             "name": format_display_name(sym),
                             "action": "BUY",
                             "price": ltp,
-                            "sl": atr_sl,
-                            "target": atr_tgt,
+                            "sl": round(max(1.0, ltp - nn["sl_dist"]), 2),
+                            "target": round(ltp + nn["tgt_dist"], 2),
                             "atr": nn["atr"],
                             "rsi": nn["rsi"],
                             "score": nn["bull_score"],
-                            "regime": nn["regime"],
                             "pattern": nn["pattern"],
                             "time": bucket,
                         }
                         LAST_SIGNAL_TS[sym] = now_sec
                     elif nn["bear_score"] >= TG_CONFIG["min_score"] and nn["body"] < 0 and not is_opt:
-                        atr_sl = round(ltp + nn["sl_dist"], 2)
-                        atr_tgt = round(max(1.0, ltp - nn["tgt_dist"]), 2)
                         signal = {
                             "symbol": sym,
                             "name": format_display_name(sym),
                             "action": "SHORT",
                             "price": ltp,
-                            "sl": atr_sl,
-                            "target": atr_tgt,
+                            "sl": round(ltp + nn["sl_dist"], 2),
+                            "target": round(max(1.0, ltp - nn["tgt_dist"]), 2),
                             "atr": nn["atr"],
                             "rsi": nn["rsi"],
                             "score": nn["bear_score"],
-                            "regime": nn["regime"],
                             "pattern": nn["pattern"],
                             "time": bucket,
                         }
@@ -570,6 +539,7 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
 async def manage_server_positions(prices: dict, signals: list):
     ist = get_ist_now()
     cur_min = ist.hour * 60 + ist.minute
+    today_str = ist.strftime("%Y-%m-%d")
     time_str = ist.strftime("%I:%M %p IST")
 
     for sig in signals:
@@ -585,41 +555,45 @@ async def manage_server_positions(prices: dict, signals: list):
             "name": sig["name"],
             "action": sig["action"],
             "entry": sig["price"],
+            "entry_date": today_str,
             "sl": sig["sl"],
             "target": sig["target"],
             "atr": sig["atr"],
             "trails": 0,
         }
         msg = (
-            f"⚡ <b>HKY-AI NEURAL SIGNAL ({sig['score']}% CONFIDENCE)</b>\n"
+            f"🚀 <b>HKY-AI SIGNAL ({sig['score']}% CONFLUENCE)</b>\n"
             f"📌 <b>{sig['name']}</b>\n"
-            f"🚀 Action: <b>{sig['action']}</b> @ <b>₹{sig['price']}</b>\n"
-            f"🎯 Target (2.2×ATR): <b>₹{sig['target']}</b>\n"
-            f"🛡️ Stop-Loss (1.2×ATR): <b>₹{sig['sl']}</b>\n"
-            f"🧠 Regime: <b>{sig.get('regime', 'ACTIVE')}</b> | ATR: <b>{sig['atr']}</b> | RSI: <b>{sig['rsi']}</b>\n"
-            f"📐 Setup: {sig['pattern']}\n"
+            f"⚡ Action: <b>{sig['action']}</b> @ <b>₹{sig['price']}</b>\n"
+            f"🎯 Target: <b>₹{sig['target']}</b> | SL: <b>₹{sig['sl']}</b>\n"
+            f"📊 ATR: <b>{sig['atr']}</b> | RSI: <b>{sig['rsi']}</b> ({sig['pattern']})\n"
             f"🕒 {time_str}"
         )
         await notify_telegram(msg)
 
     for sym in list(SERVER_POSITIONS.keys()):
         pos = SERVER_POSITIONS[sym]
-        ltp = prices.get(sym)
-        if not ltp:
-            continue
         is_mcx = sym in MCX_SYMBOLS
         is_short = pos["action"] == "SHORT"
+        ltp = prices.get(sym, pos["entry"])
 
-        if (not is_mcx and 15 * 60 + 15 <= cur_min <= 15 * 60 + 30) or (is_mcx and 23 * 60 + 40 <= cur_min <= 23 * 60 + 55):
+        # Bulletproof Pre-Close Exit (No upper cutoff trap: any open position >= 15:15 IST or from prior day exits immediately)
+        nse_past_close = (not is_mcx) and (cur_min >= 15 * 60 + 15 or pos.get("entry_date") != today_str)
+        mcx_past_close = is_mcx and (cur_min >= 23 * 60 + 40 or pos.get("entry_date") != today_str)
+
+        if nse_past_close or mcx_past_close:
             pts = round((pos["entry"] - ltp) if is_short else (ltp - pos["entry"]), 2)
             del SERVER_POSITIONS[sym]
             LAST_SIGNAL_TS[sym] = int(time.time())
             await notify_telegram(
-                f"🛡️ <b>PRE-CLOSE AUTO-EXIT (ZERO PENALTY)</b>\n"
+                f"🛡️ <b>PRE-CLOSE AUTO-EXIT</b>\n"
                 f"📌 <b>{pos['name']}</b>\n"
                 f"💵 Entry: ₹{pos['entry']} → Exit: <b>₹{ltp}</b> ({'+' if pts >= 0 else ''}{pts} pts)\n"
                 f"🕒 {time_str}"
             )
+            continue
+
+        if sym not in prices:
             continue
 
         if (not is_short and ltp >= pos["target"]) or (is_short and ltp <= pos["target"]):
@@ -628,9 +602,9 @@ async def manage_server_positions(prices: dict, signals: list):
             pos["sl"] = round(pos["target"] + step * 0.4 if is_short else pos["target"] - step * 0.4, 2)
             pos["target"] = round(ltp - step if is_short else ltp + step, 2)
             await notify_telegram(
-                f"🔒 <b>NEURAL PROFIT LOCK #{pos['trails']}</b>\n"
+                f"🔒 <b>TRAILING PROFIT LOCK #{pos['trails']}</b>\n"
                 f"📌 <b>{pos['name']}</b> @ ₹{ltp}\n"
-                f"🛡️ New Locked SL: <b>₹{pos['sl']}</b> | Next Tgt: <b>₹{pos['target']}</b>\n"
+                f"🛡️ New SL: <b>₹{pos['sl']}</b> | Next Tgt: <b>₹{pos['target']}</b>\n"
                 f"🕒 {time_str}"
             )
         elif (not is_short and ltp <= pos["sl"]) or (is_short and ltp >= pos["sl"]):
@@ -661,8 +635,10 @@ async def run_scan_cycle(active_sym: str = ""):
     )
     open_bases = [s for s in base_targets if check_market_open(s)[0]]
 
-    # Even if NSE is closed, keep MCX scanning if MCX is open
+    # Always ensure any lingering SERVER_POSITIONS past 3:15 PM / 11:40 PM are squared off even if market closed
     if not open_bases:
+        if SERVER_POSITIONS:
+            await manage_server_positions({}, [])
         return None
 
     needs_fx = any(s.replace("EQ_", "") in MCX_SYMBOLS for s in open_bases)
@@ -688,7 +664,6 @@ async def run_scan_cycle(active_sym: str = ""):
         if sig and sym not in {"NIFTY", "BANKNIFTY", "SENSEX"}:
             signals.append(sig)
 
-    # Auto-rotate ATM CE/PE options + any user-selected option contracts
     if active_sym.startswith("OPT|"):
         CUSTOM_WATCHED_OPTIONS.add(active_sym)
     opt_list = build_dynamic_atm_options(prices, ist_now)
@@ -697,7 +672,7 @@ async def run_scan_cycle(active_sym: str = ""):
     nse_nifty = await asyncio.to_thread(fetch_nse_option_chain_ltps, "NIFTY") if any("|NIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
     nse_bnf = await asyncio.to_thread(fetch_nse_option_chain_ltps, "BANKNIFTY") if any("|BANKNIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
 
-    feed_source = "GROWW LIVE API" if groww_ltps else ("NSE LIVE CHAIN" if (nse_nifty or nse_bnf) else "NEURAL BLACK-76")
+    feed_source = "GROWW LIVE" if groww_ltps else ("NSE LIVE" if (nse_nifty or nse_bnf) else "BLACK-76 VIX")
 
     for opt_key in opt_list:
         opt_meta = parse_option_key(opt_key)
@@ -712,8 +687,7 @@ async def run_scan_cycle(active_sym: str = ""):
             if not spot_ltp:
                 continue
             dte = days_to_expiry(opt_meta["expiry"], ist_now)
-            shock = SPOT_MOVE_CACHE.get(opt_meta["underlying"], 0.012)
-            opt_ltp = black76_option_price(spot_ltp, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"], vix_pct, shock)
+            opt_ltp = black76_option_price(spot_ltp, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"], vix_pct)
 
         prices[opt_key] = opt_ltp
         opt_candle, opt_sig = evaluate_atr_confluence(opt_key, opt_ltp, now_sec)
@@ -721,14 +695,12 @@ async def run_scan_cycle(active_sym: str = ""):
         if opt_sig:
             signals.append(opt_sig)
 
-    if prices:
-        await manage_server_positions(prices, signals)
+    await manage_server_positions(prices, signals)
 
     return {
         "time": now_sec,
         "vix": vix_pct,
         "feed_source": feed_source,
-        "shocks": SPOT_MOVE_CACHE,
         "atm_options": opt_list[:6],
         "movers": movers_list,
         "prices": prices,
@@ -755,19 +727,11 @@ def health():
     ist = get_ist_now()
     return {
         "status": "online",
-        "mode": "HKY_AI_NEURAL_APEX_V12",
+        "mode": "HKY_AI_PRESTIGE_CLEAN",
         "india_vix": VIX_CACHE["value"],
-        "top_movers": MOVERS_CACHE["top_keys"],
         "telegram_configured": bool(TG_CONFIG["token"] and TG_CONFIG["chat_id"]),
         "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
     }
-
-@app.get("/movers")
-def get_movers():
-    ist = get_ist_now()
-    movers = scan_top_market_movers_sync()
-    atm = build_dynamic_atm_options({}, ist)
-    return {"movers": movers, "atm_options": atm}
 
 @app.post("/telegram/test")
 async def test_telegram(cfg: TelegramPayload):
@@ -783,9 +747,9 @@ async def test_telegram(cfg: TelegramPayload):
     ist_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
     res = await asyncio.to_thread(
         send_telegram_sync,
-        f"⚡ <b>HKY-AI NEURAL APEX (v12) ONLINE</b>\n"
-        f"🧠 6-Layer Neural Confluence + Dynamic Top Movers\n"
-        f"🎯 Confidence Threshold: <b>{TG_CONFIG['min_score']}%</b>\n"
+        f"✅ <b>HKY-AI Prestige Connected</b>\n"
+        f"🎯 Confluence Threshold: <b>{TG_CONFIG['min_score']}%</b>\n"
+        f"🛡️ Pre-Close Square-Off: <b>15:15 IST (NSE) / 23:40 IST (MCX)</b>\n"
         f"🕒 {ist_str}"
     )
     return res
@@ -802,7 +766,6 @@ def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25650|CE", interval: str = "5
         df = yf.Ticker(yf_sym).history(period=period, interval=valid_iv)
         usdinr = float(yf.Ticker("INR=X").fast_info["lastPrice"]) if mode != 1.0 else 1.0
         vix_pct = fetch_live_india_vix() if opt_meta else 15.8
-        shock = SPOT_MOVE_CACHE.get(clean, 0.012) if opt_meta else 0.0
 
         candles = []
         for idx, row in df.iterrows():
@@ -816,7 +779,7 @@ def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25650|CE", interval: str = "5
                 "low": convert_price(float(row["Low"]), mode, usdinr),
                 "close": convert_price(float(row["Close"]), mode, usdinr),
             }
-            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct, shock) if opt_meta else raw_c)
+            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct) if opt_meta else raw_c)
 
         if len(candles) >= 16:
             OHLC_HISTORY[symbol] = candles[-50:]
@@ -828,7 +791,6 @@ def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25650|CE", interval: str = "5
             "market_open": is_open,
             "status": status_msg,
             "india_vix": vix_pct,
-            "shocks": SPOT_MOVE_CACHE,
             "metrics": LATEST_METRICS.get(symbol, {}),
             "candles": candles[-120:],
         }
@@ -884,7 +846,6 @@ async def live_stream(websocket: WebSocket):
                     "time": batch["time"],
                     "vix": batch["vix"],
                     "feed_source": batch["feed_source"],
-                    "shocks": batch["shocks"],
                     "atm_options": batch["atm_options"],
                     "movers": batch["movers"],
                     "prices": batch["prices"],

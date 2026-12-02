@@ -3,6 +3,8 @@ import time
 import json
 import math
 import urllib.request
+import urllib.parse
+import http.cookiejar
 import asyncio
 from datetime import datetime, timezone, timedelta
 import yfinance as yf
@@ -10,18 +12,17 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="HKY-AI Calibrated Black-76 Scanner & Telegram Engine")
+app = FastAPI(title="HKY-AI Fully Automated Option & Multi-Market Scanner")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM"}
 
 BG_FNO_WATCHLIST = [
-    "OPT|SENSEX|03 DEC 26|83400|CE",
-    "OPT|SENSEX|03 DEC 26|83300|PE",
-    "OPT|SENSEX|03 DEC 26|84800|CE",
-    "OPT|NIFTY|08 DEC 26|25600|PE",
     "OPT|NIFTY|08 DEC 26|25700|CE",
+    "OPT|NIFTY|08 DEC 26|25600|PE",
+    "OPT|SENSEX|03 DEC 26|84800|CE",
+    "OPT|SENSEX|03 DEC 26|83400|CE",
     "OPT|BANKNIFTY|29 DEC 26|64100|CE",
 ]
 BG_BASE_WATCHLIST = ["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOILM", "GOLDM", "SILVERM", "NATGASMINI"]
@@ -42,14 +43,17 @@ TG_CONFIG = {
     "min_score": int(os.getenv("MIN_CONFLUENCE_SCORE", "80")),
 }
 
-VIX_CACHE = {"value": 16.25, "updated_at": 0.0}
-SPOT_MOVE_CACHE = {}          # Stores intraday abs(% change) per underlying (e.g. SENSEX: 0.0137)
-CONTRACT_IV_OVERRIDES = {}
-CALIBRATED_IV_SCALE = 1.0
+# Optional Groww Trading API Access Token (set once in Render Environment Variables for exact Groww exchange LTPs)
+GROWW_CONFIG = {
+    "access_token": os.getenv("GROWW_ACCESS_TOKEN", "").strip(),
+}
 
+VIX_CACHE = {"value": 16.25, "updated_at": 0.0}
+SPOT_MOVE_CACHE = {}
+NSE_CHAIN_CACHE = {}          # Automated NSE option chain cache
 CANDLE_BUFFERS = {}
 OHLC_HISTORY = {}
-LAST_SIGNAL_TS = {}           # Enforces 15-minute cooldown per symbol
+LAST_SIGNAL_TS = {}
 SERVER_POSITIONS = {}
 LATEST_METRICS = {}
 
@@ -57,10 +61,7 @@ class TelegramPayload(BaseModel):
     token: str = ""
     chat_id: str = ""
     min_score: int = 80
-
-class CalibratePayload(BaseModel):
-    symbol: str
-    groww_ltp: float
+    groww_token: str = ""
 
 def get_ist_now():
     return datetime.now(IST)
@@ -120,6 +121,91 @@ def format_display_name(key: str) -> str:
         return f"{opt['underlying']} {int(opt['strike'])} {opt['opt_type']} ({opt['expiry']})"
     return key.replace("EQ_", "NSE: ")
 
+def to_groww_symbol(opt_meta: dict) -> str:
+    """Converts option metadata to Groww trading symbol format (e.g. NSE_NIFTY08DEC2625700CE)."""
+    exch = "BSE" if opt_meta["underlying"] == "SENSEX" else "NSE"
+    exp_compact = opt_meta["expiry"].replace(" ", "").upper()
+    strike_str = str(int(opt_meta["strike"]))
+    return f"{exch}_{opt_meta['underlying']}{exp_compact}{strike_str}{opt_meta['opt_type']}"
+
+def fetch_groww_live_ltps(opt_keys: list) -> dict:
+    """Tier 1 Automated Feed: Fetches exact live exchange LTPs from Groww API if GROWW_ACCESS_TOKEN is set."""
+    token = GROWW_CONFIG["access_token"]
+    if not token or not opt_keys:
+        return {}
+    sym_map = {}
+    for k in opt_keys:
+        meta = parse_option_key(k)
+        if meta:
+            sym_map[to_groww_symbol(meta)] = k
+    if not sym_map:
+        return {}
+    try:
+        symbols_param = ",".join(sym_map.keys())
+        url = f"https://api.groww.in/v1/live-data/ltp?segment=FNO&exchange_symbols={urllib.parse.quote(symbols_param)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "X-API-VERSION": "1.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            payload = body.get("payload", body)
+            out = {}
+            for g_sym, orig_key in sym_map.items():
+                if g_sym in payload and float(payload[g_sym]) > 0:
+                    out[orig_key] = round(float(payload[g_sym]), 2)
+            return out
+    except Exception:
+        return {}
+
+def fetch_nse_option_chain_ltps(underlying: str) -> dict:
+    """Tier 2 Automated Feed: Fetches live option chain LTPs directly from NSE India API."""
+    if underlying not in ("NIFTY", "BANKNIFTY"):
+        return {}
+    now = time.time()
+    cached = NSE_CHAIN_CACHE.get(underlying)
+    if cached and (now - cached["ts"] < 15):
+        return cached["data"]
+    try:
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        headers = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.nseindia.com/option-chain",
+        }
+        req_home = urllib.request.Request("https://www.nseindia.com/option-chain", headers=headers)
+        opener.open(req_home, timeout=4).read()
+
+        req_api = urllib.request.Request(
+            f"https://www.nseindia.com/api/option-chain-indices?symbol={underlying}",
+            headers=headers,
+        )
+        raw = json.loads(opener.open(req_api, timeout=5).read().decode("utf-8"))
+        lookup = {}
+        for row in raw.get("records", {}).get("data", []):
+            exp_raw = row.get("expiryDate", "")  # e.g. "08-Dec-2026"
+            try:
+                dt = datetime.strptime(exp_raw, "%d-%b-%Y")
+                exp_key = dt.strftime("%d %b %y").upper()
+            except Exception:
+                continue
+            strike = int(row.get("strikePrice", 0))
+            if "CE" in row and row["CE"].get("lastPrice", 0) > 0:
+                lookup[f"OPT|{underlying}|{exp_key}|{strike}|CE"] = round(float(row["CE"]["lastPrice"]), 2)
+            if "PE" in row and row["PE"].get("lastPrice", 0) > 0:
+                lookup[f"OPT|{underlying}|{exp_key}|{strike}|PE"] = round(float(row["PE"]["lastPrice"]), 2)
+        if lookup:
+            NSE_CHAIN_CACHE[underlying] = {"ts": now, "data": lookup}
+        return lookup
+    except Exception:
+        return cached["data"] if cached else {}
+
 def days_to_expiry(expiry_str: str, ref_dt: datetime) -> float:
     try:
         exp_dt = datetime.strptime(expiry_str.strip(), "%d %b %y").replace(hour=15, minute=30, tzinfo=IST)
@@ -130,93 +216,37 @@ def days_to_expiry(expiry_str: str, ref_dt: datetime) -> float:
 def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
-def compute_model_iv(
-    spot: float,
-    strike: float,
-    dte_days: float,
-    underlying: str,
-    vix_pct: float,
-    intraday_shock: float = 0.0,
-    apply_scale: bool = True,
-) -> float:
-    """
-    Calibrated Indian Index Option IV Curve:
-    - Accounts for 1-DTE expiry gamma premium (<= 2.5 DTE)
-    - Scales up dynamically during intraday index sell-offs/rallies (e.g. -1.37% Sensex drop)
-    - Applies institutional OTM Put/Call volatility smile
-    """
+def compute_model_iv(spot: float, strike: float, dte_days: float, underlying: str, vix_pct: float, intraday_shock: float = 0.0) -> float:
     base_vix = (vix_pct / 100.0) * (1.06 if underlying == "BANKNIFTY" else 1.0)
-    if dte_days <= 2.5:
-        term_factor = 1.18   # Expiry-week gamma & gap risk expansion
-    elif dte_days <= 10:
-        term_factor = 0.96
-    else:
-        term_factor = 1.0
-
-    # Intraday volatility expansion: 1.37% index move -> ~1.25x realized IV expansion
+    term_factor = 1.18 if dte_days <= 2.5 else (0.96 if dte_days <= 10 else 1.0)
     shock_boost = 1.0 + min(0.65, intraday_shock * 18.0)
-
-    # Volatility smile / skew across strikes
     moneyness = (strike - spot) / max(spot, 1.0)
     smile_factor = max(0.85, min(1.40, 1.0 - 0.35 * moneyness + 3.2 * (moneyness ** 2)))
+    return max(0.08, min(1.50, base_vix * term_factor * shock_boost * smile_factor))
 
-    scale = CALIBRATED_IV_SCALE if apply_scale else 1.0
-    return max(0.08, min(1.50, base_vix * term_factor * shock_boost * smile_factor * scale))
-
-def black76_option_price(
-    spot: float,
-    strike: float,
-    opt_type: str,
-    dte_days: float,
-    underlying: str,
-    vix_pct: float = 16.25,
-    intraday_shock: float = 0.0,
-    override_iv: float = None,
-) -> float:
+def black76_option_price(spot: float, strike: float, opt_type: str, dte_days: float, underlying: str, vix_pct: float = 16.25, intraday_shock: float = 0.0) -> float:
+    """Tier 3 Automated Fallback: Black-76 Forward Option Pricer using live VIX & intraday volatility."""
     if spot <= 0 or strike <= 0:
         return 10.0
     T = max(dte_days, 0.08) / 365.0
     r = 0.065
     q = 0.011 if underlying in ("NIFTY", "SENSEX") else 0.008
     F = spot * math.exp((r - q) * T)
-
-    iv = (
-        override_iv
-        if (override_iv and override_iv > 0)
-        else compute_model_iv(F, strike, dte_days, underlying, vix_pct, intraday_shock, True)
-    )
+    iv = compute_model_iv(F, strike, dte_days, underlying, vix_pct, intraday_shock)
     vol_sqrt_t = iv * math.sqrt(T)
-
     d1 = (math.log(F / strike) + 0.5 * iv * iv * T) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
     discount = math.exp(-r * T)
-
-    if opt_type == "CE":
-        val = discount * (F * norm_cdf(d1) - strike * norm_cdf(d2))
-    else:
-        val = discount * (strike * norm_cdf(-d2) - F * norm_cdf(-d1))
+    val = discount * (F * norm_cdf(d1) - strike * norm_cdf(d2)) if opt_type == "CE" else discount * (strike * norm_cdf(-d2) - F * norm_cdf(-d1))
     return round(max(val, 1.0), 2)
 
-def solve_implied_vol(target_ltp: float, spot: float, strike: float, opt_type: str, dte_days: float, underlying: str) -> float:
-    low, high = 0.04, 1.80
-    for _ in range(36):
-        mid = 0.5 * (low + high)
-        est = black76_option_price(spot, strike, opt_type, dte_days, underlying, override_iv=mid)
-        if est < target_ltp:
-            low = mid
-        else:
-            high = mid
-    return round(0.5 * (low + high), 5)
-
-def spot_candle_to_option_candle(spot_c: dict, opt_meta: dict, ref_dt: datetime, opt_key: str, vix_pct: float, shock: float) -> dict:
+def spot_candle_to_option_candle(spot_c: dict, opt_meta: dict, ref_dt: datetime, vix_pct: float, shock: float) -> dict:
     dte = days_to_expiry(opt_meta["expiry"], ref_dt)
     k, t, u = opt_meta["strike"], opt_meta["opt_type"], opt_meta["underlying"]
-    ov_iv = CONTRACT_IV_OVERRIDES.get(opt_key)
-
-    o_opt = black76_option_price(spot_c["open"], k, t, dte, u, vix_pct, shock, ov_iv)
-    c_opt = black76_option_price(spot_c["close"], k, t, dte, u, vix_pct, shock, ov_iv)
-    h_opt = black76_option_price(spot_c["high"], k, t, dte, u, vix_pct, shock, ov_iv)
-    l_opt = black76_option_price(spot_c["low"], k, t, dte, u, vix_pct, shock, ov_iv)
+    o_opt = black76_option_price(spot_c["open"], k, t, dte, u, vix_pct, shock)
+    c_opt = black76_option_price(spot_c["close"], k, t, dte, u, vix_pct, shock)
+    h_opt = black76_option_price(spot_c["high"], k, t, dte, u, vix_pct, shock)
+    l_opt = black76_option_price(spot_c["low"], k, t, dte, u, vix_pct, shock)
     pts = [o_opt, c_opt, h_opt, l_opt]
     return {"time": spot_c["time"], "open": o_opt, "high": round(max(pts), 2), "low": round(min(pts), 2), "close": c_opt}
 
@@ -264,7 +294,6 @@ def fetch_single_ltp(key: str, usdinr: float) -> float:
         return round(price, 2)
     return convert_price(price, mode, usdinr)
 
-# --- Technical Indicator Engine: EMA, Wilder RSI(14), ATR(14) ---
 def compute_ema(values, period: int) -> float:
     if not values:
         return 0.0
@@ -302,7 +331,6 @@ def compute_atr(candles, period: int = 14) -> float:
     return round(sum(recent) / len(recent), 2)
 
 def seed_symbol_history_sync(sym: str):
-    """Pre-loads 35 real 5m candles so RSI(14) and ATR(14) are accurate on the very first tick."""
     if len(OHLC_HISTORY.get(sym, [])) >= 16:
         return
     try:
@@ -325,14 +353,13 @@ def seed_symbol_history_sync(sym: str):
                 "low": convert_price(float(row["Low"]), mode, usdinr),
                 "close": convert_price(float(row["Close"]), mode, usdinr),
             }
-            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, sym, vix_pct, shock) if opt_meta else raw_c)
+            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct, shock) if opt_meta else raw_c)
         if candles:
             OHLC_HISTORY[sym] = candles
     except Exception:
         pass
 
 def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
-    # Evaluate on 3-minute bars (180s) to filter 1-minute noise
     bucket = now_sec - (now_sec % 180)
     prev_c = CANDLE_BUFFERS.get(sym)
     signal = None
@@ -344,7 +371,6 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
             if len(hist) > 60:
                 hist.pop(0)
 
-            # Require at least 16 candles so Wilder RSI(14) and ATR(14) are fully warmed up
             if len(hist) >= 16:
                 closes = [c["close"] for c in hist]
                 ema9 = round(compute_ema(closes[-9:], 9), 2)
@@ -413,7 +439,6 @@ def evaluate_atr_confluence(sym: str, ltp: float, now_sec: int):
                     "tgt_dist": round(atr14 * 2.2, 2),
                 }
 
-                # Enforce 15-minute (900s) cooldown per symbol to prevent spam
                 cooldown_ok = (now_sec - LAST_SIGNAL_TS.get(sym, 0)) >= 900
                 if cooldown_ok and volatility_ok:
                     if bull_score >= TG_CONFIG["min_score"] and body > 0:
@@ -542,7 +567,7 @@ async def manage_server_positions(prices: dict, signals: list):
 WATCHED_OPTIONS = set(BG_FNO_WATCHLIST)
 CONNECTED_CLIENTS = set()
 
-async def run_scan_cycle(active_sym: str = "OPT|SENSEX|03 DEC 26|84800|CE"):
+async def run_scan_cycle(active_sym: str = "OPT|NIFTY|08 DEC 26|25700|CE"):
     base_targets = list(dict.fromkeys(BG_BASE_WATCHLIST + ([active_sym] if not active_sym.startswith("OPT|") else [])))
     open_bases = [s for s in base_targets if check_market_open(s)[0]]
     if not open_bases:
@@ -572,19 +597,30 @@ async def run_scan_cycle(active_sym: str = "OPT|SENSEX|03 DEC 26|84800|CE"):
         if sig and sym not in {"NIFTY", "BANKNIFTY", "SENSEX"}:
             signals.append(sig)
 
-    for opt_key in list(WATCHED_OPTIONS):
+    # Automated 3-Tier Option LTP Resolution (Groww API -> NSE Live Option Chain -> Black-76 VIX)
+    opt_list = list(WATCHED_OPTIONS)
+    groww_ltps = await asyncio.to_thread(fetch_groww_live_ltps, opt_list) if GROWW_CONFIG["access_token"] else {}
+    nse_nifty = await asyncio.to_thread(fetch_nse_option_chain_ltps, "NIFTY") if any("|NIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
+    nse_bnf = await asyncio.to_thread(fetch_nse_option_chain_ltps, "BANKNIFTY") if any("|BANKNIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
+
+    feed_source = "GROWW LIVE API" if groww_ltps else ("NSE LIVE CHAIN" if (nse_nifty or nse_bnf) else "AUTO BLACK-76 VIX")
+
+    for opt_key in opt_list:
         opt_meta = parse_option_key(opt_key)
         if not opt_meta:
             continue
-        spot_ltp = prices.get(opt_meta["underlying"])
-        if not spot_ltp:
-            continue
         if len(OHLC_HISTORY.get(opt_key, [])) < 16:
             await asyncio.to_thread(seed_symbol_history_sync, opt_key)
-        dte = days_to_expiry(opt_meta["expiry"], ist_now)
-        shock = SPOT_MOVE_CACHE.get(opt_meta["underlying"], 0.012)
-        ov_iv = CONTRACT_IV_OVERRIDES.get(opt_key)
-        opt_ltp = black76_option_price(spot_ltp, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"], vix_pct, shock, ov_iv)
+
+        opt_ltp = groww_ltps.get(opt_key) or nse_nifty.get(opt_key) or nse_bnf.get(opt_key)
+        if not opt_ltp:
+            spot_ltp = prices.get(opt_meta["underlying"])
+            if not spot_ltp:
+                continue
+            dte = days_to_expiry(opt_meta["expiry"], ist_now)
+            shock = SPOT_MOVE_CACHE.get(opt_meta["underlying"], 0.012)
+            opt_ltp = black76_option_price(spot_ltp, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"], vix_pct, shock)
+
         prices[opt_key] = opt_ltp
         opt_candle, opt_sig = evaluate_atr_confluence(opt_key, opt_ltp, now_sec)
         candles[opt_key] = opt_candle
@@ -597,7 +633,7 @@ async def run_scan_cycle(active_sym: str = "OPT|SENSEX|03 DEC 26|84800|CE"):
     return {
         "time": now_sec,
         "vix": vix_pct,
-        "iv_scale": round(CALIBRATED_IV_SCALE, 3),
+        "feed_source": feed_source,
         "shocks": SPOT_MOVE_CACHE,
         "prices": prices,
         "signals": signals,
@@ -612,7 +648,7 @@ async def background_autonomous_loop():
                 await run_scan_cycle()
         except Exception:
             pass
-        await asyncio.sleep(6)
+        await asyncio.sleep(5)
 
 @app.on_event("startup")
 async def startup_event():
@@ -623,46 +659,12 @@ def health():
     ist = get_ist_now()
     return {
         "status": "online",
-        "mode": "BLACK76_1DTE_CALIBRATED_SCANNER",
+        "mode": "AUTOMATED_LIVE_OPTION_SCANNER",
+        "groww_api_active": bool(GROWW_CONFIG["access_token"]),
         "india_vix": VIX_CACHE["value"],
-        "iv_scale": round(CALIBRATED_IV_SCALE, 3),
         "telegram_configured": bool(TG_CONFIG["token"] and TG_CONFIG["chat_id"]),
         "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
     }
-
-@app.post("/calibrate")
-def calibrate_to_groww(payload: CalibratePayload):
-    global CALIBRATED_IV_SCALE
-    opt_meta = parse_option_key(payload.symbol)
-    if not opt_meta or payload.groww_ltp <= 0:
-        return {"ok": False, "error": "Select a valid CE/PE option and enter Groww LTP > 0"}
-
-    try:
-        spot = fetch_single_ltp(opt_meta["underlying"], 1.0)
-        vix_pct = fetch_live_india_vix()
-        ist_now = get_ist_now()
-        dte = days_to_expiry(opt_meta["expiry"], ist_now)
-        shock = SPOT_MOVE_CACHE.get(opt_meta["underlying"], 0.012)
-
-        solved_iv = solve_implied_vol(payload.groww_ltp, spot, opt_meta["strike"], opt_meta["opt_type"], dte, opt_meta["underlying"])
-        model_iv = compute_model_iv(spot, opt_meta["strike"], dte, opt_meta["underlying"], vix_pct, shock, apply_scale=False)
-
-        CONTRACT_IV_OVERRIDES[payload.symbol] = solved_iv
-        CALIBRATED_IV_SCALE = max(0.50, min(1.80, solved_iv / max(model_iv, 0.05)))
-        CANDLE_BUFFERS.pop(payload.symbol, None)
-        OHLC_HISTORY.pop(payload.symbol, None)
-
-        return {
-            "ok": True,
-            "symbol": payload.symbol,
-            "spot": spot,
-            "india_vix": vix_pct,
-            "groww_ltp": payload.groww_ltp,
-            "solved_iv_pct": round(solved_iv * 100, 2),
-            "iv_scale": round(CALIBRATED_IV_SCALE, 3),
-        }
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
 
 @app.post("/telegram/test")
 async def test_telegram(cfg: TelegramPayload):
@@ -672,19 +674,21 @@ async def test_telegram(cfg: TelegramPayload):
         TG_CONFIG["chat_id"] = cfg.chat_id.strip()
     if cfg.min_score:
         TG_CONFIG["min_score"] = max(50, min(95, cfg.min_score))
+    if cfg.groww_token.strip():
+        GROWW_CONFIG["access_token"] = cfg.groww_token.strip()
 
     ist_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
     res = await asyncio.to_thread(
         send_telegram_sync,
-        f"✅ <b>HKY-AI Prestige Calibrated!</b>\n"
-        f"📐 Black-76 1-DTE + India VIX ({VIX_CACHE['value']}%)\n"
+        f"✅ <b>HKY-AI Prestige Automated Mode!</b>\n"
+        f"📡 Feed: <b>{'Groww Live API' if GROWW_CONFIG['access_token'] else 'Automated NSE/VIX Engine'}</b>\n"
         f"🎯 Min Confluence: <b>{TG_CONFIG['min_score']}%</b> (15m Cooldown)\n"
         f"🕒 {ist_str}"
     )
     return res
 
 @app.get("/history")
-def get_history(symbol: str = "OPT|SENSEX|03 DEC 26|84800|CE", interval: str = "5m"):
+def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25700|CE", interval: str = "5m"):
     try:
         opt_meta = parse_option_key(symbol)
         clean = opt_meta["underlying"] if opt_meta else symbol.replace("EQ_", "")
@@ -709,7 +713,7 @@ def get_history(symbol: str = "OPT|SENSEX|03 DEC 26|84800|CE", interval: str = "
                 "low": convert_price(float(row["Low"]), mode, usdinr),
                 "close": convert_price(float(row["Close"]), mode, usdinr),
             }
-            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, symbol, vix_pct, shock) if opt_meta else raw_c)
+            candles.append(spot_candle_to_option_candle(raw_c, opt_meta, ist_dt, vix_pct, shock) if opt_meta else raw_c)
 
         if candles:
             OHLC_HISTORY[symbol] = candles[-50:]
@@ -737,7 +741,6 @@ def get_history(symbol: str = "OPT|SENSEX|03 DEC 26|84800|CE", interval: str = "
             "market_open": is_open,
             "status": status_msg,
             "india_vix": vix_pct,
-            "iv_scale": round(CALIBRATED_IV_SCALE, 3),
             "shocks": SPOT_MOVE_CACHE,
             "metrics": LATEST_METRICS.get(symbol, {}),
             "candles": candles[-120:],
@@ -749,7 +752,7 @@ def get_history(symbol: str = "OPT|SENSEX|03 DEC 26|84800|CE", interval: str = "
 async def live_stream(websocket: WebSocket):
     await websocket.accept()
     CONNECTED_CLIENTS.add(websocket)
-    state = {"symbol": "OPT|SENSEX|03 DEC 26|84800|CE"}
+    state = {"symbol": "OPT|NIFTY|08 DEC 26|25700|CE"}
 
     async def listen_client():
         try:
@@ -771,6 +774,8 @@ async def live_stream(websocket: WebSocket):
                         TG_CONFIG["chat_id"] = str(tg["chat_id"]).strip()
                     if tg.get("min_score"):
                         TG_CONFIG["min_score"] = int(tg["min_score"])
+                    if tg.get("groww_token"):
+                        GROWW_CONFIG["access_token"] = str(tg["groww_token"]).strip()
         except Exception:
             pass
 
@@ -791,7 +796,7 @@ async def live_stream(websocket: WebSocket):
                     "type": "scan",
                     "time": batch["time"],
                     "vix": batch["vix"],
-                    "iv_scale": batch["iv_scale"],
+                    "feed_source": batch["feed_source"],
                     "shocks": batch["shocks"],
                     "prices": batch["prices"],
                     "signals": batch["signals"],

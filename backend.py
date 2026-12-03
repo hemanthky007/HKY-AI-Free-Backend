@@ -13,7 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="HKY-AI v18 — Adaptive Reversal, News & Unlimited Runner Engine")
+app = FastAPI(title="HKY-AI v18 — Adaptive Reversal, News & Server-Synced Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -62,7 +62,7 @@ NSE_CHAIN_CACHE = {}
 MOVERS_CACHE = {"updated_at": 0.0, "list": [], "top_keys": ["EQ_BEL", "EQ_TCS", "EQ_ADANIPORTS", "EQ_RELIANCE"]}
 CUSTOM_WATCHED_OPTIONS = set()
 CANDLE_BUFFERS, OHLC_HISTORY, LAST_SIGNAL_TS, SERVER_POSITIONS, LATEST_METRICS, LATEST_SCAN_SNAPSHOT = {}, {}, {}, {}, {}, {}
-PRICE_TAPE = {}  # Tracks rolling 2-minute tick history for sudden velocity spike detection
+PRICE_TAPE = {}
 CONNECTED_CLIENTS = set()
 
 BULL_NEWS_WORDS = ("rally", "surge", "jump", "soar", "breakout", "rate cut", "upgrade", "buy", "record high", "inflow", "fii buy", "rebound", "bullish", "strong earnings", "nod", "approval")
@@ -144,7 +144,6 @@ def to_groww_symbol(opt_meta: dict) -> str:
     exch = "BSE" if opt_meta["underlying"] == "SENSEX" else "NSE"
     return f"{exch}_{opt_meta['underlying']}{opt_meta['expiry'].replace(' ', '').upper()}{int(opt_meta['strike'])}{opt_meta['opt_type']}"
 
-# --- Live Breaking News Sentiment Engine (RSS XML, zero extra dependencies) ---
 def fetch_live_news_sync() -> dict:
     now = time.time()
     if now - NEWS_CACHE["updated_at"] < 45:
@@ -177,7 +176,6 @@ def fetch_live_news_sync() -> dict:
         NEWS_CACHE.update({"updated_at": now, "score": clamped, "bias": bias, "headline": items[0]["title"], "items": items[:8]})
     return NEWS_CACHE
 
-# --- 5-Year Historical Market Regime Calibration (200-DMA + Multi-Year Pivots) ---
 def seed_5y_regime_sync(sym: str):
     base = parse_option_key(sym)["underlying"] if sym.startswith("OPT|") else sym
     if base in REGIME_5Y_CACHE:
@@ -380,7 +378,6 @@ def scan_top_market_movers_sync() -> list:
         pass
     return MOVERS_CACHE["list"]
 
-# --- Indicators, 5-Year Patterns & 2-Minute Velocity Spike Engine ---
 def compute_ema(vals, period: int) -> float:
     if not vals: return 0.0
     k, ema = 2.0 / (period + 1), vals[0]
@@ -424,7 +421,6 @@ def compute_supertrend_bias(candles, period: int = 7) -> str:
     return "BULLISH" if cn > compute_ema([x["close"] for x in candles[-9:]], 9) else "BEARISH"
 
 def record_tick_velocity(sym: str, ltp: float, now_sec: int) -> float:
-    """Returns 2-minute percentage velocity to detect sudden option/commodity buying surges."""
     tape = PRICE_TAPE.setdefault(sym, [])
     tape.append((now_sec, ltp))
     cutoff = now_sec - 125
@@ -438,32 +434,27 @@ def detect_chart_pattern(hist: list, live_c: dict, vwap: float, vel_2m: float, i
     prev = hist[-1]
     prev2 = hist[-2] if len(hist) >= 2 else prev
     body = live_c["close"] - live_c["open"]
-    rng = max(live_c["high"] - live_c["low"], 0.01)
     l_wick = min(live_c["open"], live_c["close"]) - live_c["low"]
     u_wick = live_c["high"] - max(live_c["open"], live_c["close"])
     rec_hi = max(c["high"] for c in hist[-10:])
     rec_lo = min(c["low"] for c in hist[-10:])
 
-    # 1. Sudden 2-Minute Velocity Ignition (Captures rapid +100% option surges early)
     if (is_opt and vel_2m >= 4.5) or (not is_opt and vel_2m >= 0.45):
         return f"Velocity Buying Surge (+{vel_2m}% in 2m)", "BULL"
     if not is_opt and vel_2m <= -0.45:
         return f"Velocity Selling Breakdown ({vel_2m}% in 2m)", "BEAR"
 
-    # 2. NR4 / Inside-Bar Volatility Squeeze Breakout
     inside_bar = prev["high"] <= prev2["high"] and prev["low"] >= prev2["low"]
     if inside_bar and live_c["close"] > prev["high"]:
         return "Volatility Squeeze Breakout (Inside Bar)", "BULL"
     if inside_bar and live_c["close"] < prev["low"]:
         return "Volatility Squeeze Breakdown (Inside Bar)", "BEAR"
 
-    # 3. Swing / Opening Range Breakout
     if live_c["close"] > rec_hi and body > 0:
         return f"Range Breakout > ₹{rec_hi:.1f}", "BULL"
     if live_c["close"] < rec_lo and body < 0:
         return f"Range Breakdown < ₹{rec_lo:.1f}", "BEAR"
 
-    # 4. Engulfing & Pin-Bar Reversals
     if body > 0 and prev["close"] < prev["open"] and live_c["close"] >= prev["open"]:
         return "Bullish Engulfing Reversal", "BULL"
     if body < 0 and prev["close"] > prev["open"] and live_c["close"] <= prev["open"]:
@@ -473,7 +464,6 @@ def detect_chart_pattern(hist: list, live_c: dict, vwap: float, vel_2m: float, i
     if u_wick > abs(body) * 1.4 and body <= 0:
         return "Supply Pin-Bar (Shooting Star)", "BEAR"
 
-    # 5. VWAP Institutional Reclaim / Rejection
     if prev["close"] <= vwap and live_c["close"] > vwap:
         return "VWAP Institutional Reclaim", "BULL"
     if prev["close"] >= vwap and live_c["close"] < vwap:
@@ -512,14 +502,12 @@ def adaptive_analysis_score(sym: str, hist: list, live_c: dict, is_opt: bool, is
     strong_candle = (abs(body) / max(live_c["high"] - live_c["low"], 0.01)) >= 0.42
     spike_detected = (is_opt and vel_2m >= 4.5) or (not is_opt and abs(vel_2m) >= 0.45)
 
-    # Volatility floor ensures minimum ₹1,500-₹2,500 profit scale on ₹25k F&O and real moves on MCX/EQ
     min_atr = ltp * (0.05 if is_opt else (0.0038 if is_mcx else 0.0045))
     eff_atr = round(max(atr14, min_atr), 2)
     delta_ok = (0.30 <= abs(greeks.get("delta", 0.5)) <= 0.78) if (is_opt and greeks) else True
 
     news_sc = NEWS_CACHE["score"]
     opt_meta = parse_option_key(sym)
-    # For PE options, bearish market news is bullish for the PE premium
     eff_news = -news_sc if (opt_meta and opt_meta["opt_type"] == "PE") else news_sc
 
     bull_w = (
@@ -543,7 +531,7 @@ def adaptive_analysis_score(sym: str, hist: list, live_c: dict, is_opt: bool, is
 
     bull_sc, bear_sc = min(99, int(round(bull_w * 100))), min(99, int(round(bear_w * 100)))
     sl_dist = round(max(eff_atr * (2.2 if is_opt else 1.8), ltp * (0.14 if is_opt else 0.009)), 2)
-    min_tgt = round(max(eff_atr * 2.0, ltp * (0.10 if is_opt else 0.011)), 2)  # Min 10% F&O (₹2,500 on ₹25k) initial milestone; Runner is unlimited
+    min_tgt = round(max(eff_atr * 2.0, ltp * (0.10 if is_opt else 0.011)), 2)
 
     return {
         "atr": eff_atr, "rsi": rsi14, "ema9": ema9, "ema21": ema21, "vwap": vwap,
@@ -631,7 +619,6 @@ async def manage_server_positions(prices: dict, signals: list):
     ist = get_ist_now()
     cur_min, today_str, time_str = ist.hour * 60 + ist.minute, ist.strftime("%Y-%m-%d"), ist.strftime("%I:%M %p IST")
 
-    # 1. Open new positions from confirmed signals
     for sig in signals:
         sym = sig["symbol"]
         if sym in SERVER_POSITIONS: continue
@@ -640,12 +627,13 @@ async def manage_server_positions(prices: dict, signals: list):
         SERVER_POSITIONS[sym] = {
             "symbol": sym, "segment": sig["segment"], "name": sig["name"], "action": sig["action"],
             "entry": sig["price"], "peak": sig["price"], "entry_date": today_str,
+            "entry_ts": int(time.time()),
             "sl": sig["sl"], "target": sig["target"], "atr": sig["atr"],
+            "rsi": sig.get("rsi", 55), "score": sig.get("score", 76), "pattern": sig.get("pattern", "AI Signal"),
             "floor_stage": 0, "runner_mode": False, "sl_breaches": 0,
         }
         await notify_telegram(build_telegram_card(sig, time_str, "HKY-AI BUY SIGNAL" if sig["action"] == "BUY" else "HKY-AI SHORT SIGNAL"))
 
-    # 2. Manage open trades: Minimum Profit Floor + Unlimited Velocity Runner + Reversal Flip
     for sym in list(SERVER_POSITIONS.keys()):
         pos = SERVER_POSITIONS[sym]
         is_mcx, is_opt = sym in MCX_SYMBOLS, sym.startswith("OPT|")
@@ -654,7 +642,6 @@ async def manage_server_positions(prices: dict, signals: list):
         pts = round((pos["entry"] - ltp) if is_short else (ltp - pos["entry"]), 2)
         gain_pct = round((pts / max(pos["entry"], 0.1)) * 100.0, 2)
 
-        # Pre-close square-off guard
         if ((not is_mcx) and (cur_min >= 15 * 60 + 15 or pos["entry_date"] != today_str)) or (is_mcx and (cur_min >= 23 * 60 + 40 or pos["entry_date"] != today_str)):
             del SERVER_POSITIONS[sym]
             LAST_SIGNAL_TS[sym] = int(time.time())
@@ -663,14 +650,12 @@ async def manage_server_positions(prices: dict, signals: list):
 
         if sym not in prices: continue
 
-        # Track best favorable peak price
         pos["peak"] = min(pos["peak"], ltp) if is_short else max(pos["peak"], ltp)
         peak_pts = abs(pos["peak"] - pos["entry"])
         peak_pct = (peak_pts / max(pos["entry"], 0.1)) * 100.0
         nn = LATEST_METRICS.get(sym, {})
         vel_2m = nn.get("vel_2m", 0.0)
 
-        # Minimum Profit Floor Ladder (F&O: +6% BE -> +9.5% locks +6% [₹1.5k/25k] -> +14% locks +10% [₹2.5k/25k] + Unlimited Runner)
         be_th, fl1_th, fl1_lk, fl2_th, fl2_lk = (6.0, 9.5, 6.0, 14.0, 10.0) if is_opt else (0.65, 1.15, 0.70, 1.80, 1.25)
 
         if pos["floor_stage"] < 1 and gain_pct >= be_th:
@@ -689,21 +674,17 @@ async def manage_server_positions(prices: dict, signals: list):
             pos["sl"] = round(pos["entry"] * (1 - fl2_lk / 100.0) if is_short else pos["entry"] * (1 + fl2_lk / 100.0), 2)
             await notify_telegram(f"🚀 <b>UNLIMITED RUNNER MODE ACTIVE (+{gain_pct:.1f}%)</b>\n📌 <b>{pos['name']}</b> @ <b>₹{ltp}</b>\n🔒 Profit Floor Locked (+{fl2_lk}%): <b>₹{pos['sl']}</b> • Riding upside with dynamic trail\n🕒 {time_str}")
 
-        # Unlimited Runner Dynamic Trailing (Never hard-caps +100% option surges)
         if pos["runner_mode"]:
-            # Lock higher percentage of peak gain as move explodes (+45% -> 72% locked, +90% -> 82% locked)
             if is_opt and peak_pct >= 90.0:
                 new_sl = round(pos["entry"] + peak_pts * 0.82, 2)
             elif is_opt and peak_pct >= 45.0:
                 new_sl = round(pos["entry"] + peak_pts * 0.72, 2)
             else:
-                # Wider trail during active buying surge so 2-minute spikes breathe; tighter when slowing
                 trail_frac = 0.085 if (is_opt and vel_2m >= 4.0) else (0.06 if is_opt else 0.0075)
                 new_sl = round(pos["peak"] * (1 + trail_frac) if is_short else pos["peak"] * (1 - trail_frac), 2)
             if (not is_short and new_sl > pos["sl"]) or (is_short and new_sl < pos["sl"]):
                 pos["sl"] = new_sl
 
-        # Immediate Trend-Reversal Detection & Opposite-Leg Flip
         trend_reversed = False
         if nn:
             if not is_short and nn.get("supertrend") == "BEARISH" and ltp < nn.get("vwap", ltp) and nn.get("bear_score", 0) >= 68:
@@ -716,7 +697,6 @@ async def manage_server_positions(prices: dict, signals: list):
             LAST_SIGNAL_TS[sym] = int(time.time())
             await notify_telegram(f"🔄 <b>EXIT — TREND REVERSAL DETECTED</b>\n📌 <b>{pos['name']}</b>\n💵 Entry: ₹{pos['entry']} → Exit: <b>₹{ltp}</b> ({pts:+.2f} pts / {gain_pct:+.1f}%)\n🕒 {time_str}")
 
-            # Check opposite leg immediately (CE <-> PE for F&O, BUY <-> SHORT for Equity/MCX)
             if is_opt:
                 opp_key = opposite_option_key(sym)
                 opp_nn = LATEST_METRICS.get(opp_key, {})
@@ -729,7 +709,7 @@ async def manage_server_positions(prices: dict, signals: list):
                         "htf_trend": opp_nn["htf_trend"], "vel_2m": opp_nn.get("vel_2m", 0), "score": opp_nn["bull_score"],
                         "pattern": f"Reversal Flip → {opp_nn.get('pattern', 'Momentum')}", "greeks": opp_nn.get("greeks", {}), "time": int(time.time()),
                     }
-                    SERVER_POSITIONS[opp_key] = {"symbol": opp_key, "segment": "FNO", "name": flip_sig["name"], "action": "BUY", "entry": opp_px, "peak": opp_px, "entry_date": today_str, "sl": flip_sig["sl"], "target": flip_sig["target"], "atr": flip_sig["atr"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
+                    SERVER_POSITIONS[opp_key] = {"symbol": opp_key, "segment": "FNO", "name": flip_sig["name"], "action": "BUY", "entry": opp_px, "peak": opp_px, "entry_date": today_str, "entry_ts": int(time.time()), "sl": flip_sig["sl"], "target": flip_sig["target"], "atr": flip_sig["atr"], "rsi": flip_sig["rsi"], "score": flip_sig["score"], "pattern": flip_sig["pattern"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
                     await notify_telegram(build_telegram_card(flip_sig, time_str, "REVERSAL FLIP — BUY"))
             else:
                 new_act = "BUY" if is_short else "SHORT"
@@ -743,11 +723,10 @@ async def manage_server_positions(prices: dict, signals: list):
                         "supertrend": nn["supertrend"], "htf_trend": nn["htf_trend"], "vel_2m": vel_2m, "score": opp_sc,
                         "pattern": f"Reversal Flip → {nn.get('pattern', 'Momentum')}", "greeks": {}, "time": int(time.time()),
                     }
-                    SERVER_POSITIONS[sym] = {"symbol": sym, "segment": pos["segment"], "name": pos["name"], "action": new_act, "entry": ltp, "peak": ltp, "entry_date": today_str, "sl": new_sl, "target": new_tg, "atr": nn["atr"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
+                    SERVER_POSITIONS[sym] = {"symbol": sym, "segment": pos["segment"], "name": pos["name"], "action": new_act, "entry": ltp, "peak": ltp, "entry_date": today_str, "entry_ts": int(time.time()), "sl": new_sl, "target": new_tg, "atr": nn["atr"], "rsi": nn["rsi"], "score": opp_sc, "pattern": flip_sig["pattern"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
                     await notify_telegram(build_telegram_card(flip_sig, time_str, f"REVERSAL FLIP — {new_act}"))
             continue
 
-        # Stop-Loss / Trailing Profit Booking Check (3-tick confirmation on initial SL)
         if (not is_short and ltp <= pos["sl"]) or (is_short and ltp >= pos["sl"]):
             pos["sl_breaches"] += 1
             if pos["floor_stage"] > 0 or pos["sl_breaches"] >= 3:
@@ -809,7 +788,8 @@ async def run_scan_cycle(active_sym: str = ""):
         "type": "scan", "time": now_sec, "vix": vix_pct, "sentiment": sentiment, "news": news,
         "feed_source": feed_source, "mcx_window_active": is_mcx_evening_window(ist_now),
         "atm_options": opt_list[:6], "movers": movers_list, "prices": prices,
-        "signals": signals, "candles": candles, "metrics": LATEST_METRICS,
+        "signals": signals, "server_positions": list(SERVER_POSITIONS.values()),
+        "candles": candles, "metrics": LATEST_METRICS,
     }
     LATEST_SCAN_SNAPSHOT.clear()
     LATEST_SCAN_SNAPSHOT.update(snap)
@@ -833,6 +813,7 @@ def health():
     return {
         "status": "online", "mode": "HKY_AI_ADAPTIVE_RUNNER_V18",
         "sentiment": SENTIMENT_CACHE, "news": {"bias": NEWS_CACHE["bias"], "score": NEWS_CACHE["score"], "headline": NEWS_CACHE["headline"]},
+        "active_server_positions": len(SERVER_POSITIONS),
         "mcx_evening_window_active": is_mcx_evening_window(ist), "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
     }
 
@@ -864,7 +845,7 @@ async def get_option_chain(underlying: str = "NIFTY"):
 async def http_live_pulse(symbol: str = ""):
     if symbol.startswith("OPT|"): CUSTOM_WATCHED_OPTIONS.add(symbol)
     snap = await run_scan_cycle(symbol) if (not LATEST_SCAN_SNAPSHOT or time.time() - LATEST_SCAN_SNAPSHOT.get("time", 0) > 2.0) else LATEST_SCAN_SNAPSHOT
-    return snap or {"type": "market_closed", "sentiment": SENTIMENT_CACHE, "news": NEWS_CACHE}
+    return snap or {"type": "market_closed", "sentiment": SENTIMENT_CACHE, "news": NEWS_CACHE, "server_positions": list(SERVER_POSITIONS.values())}
 
 @app.post("/telegram/test")
 async def test_telegram(cfg: ConfigPayload):
@@ -882,7 +863,7 @@ async def test_telegram(cfg: ConfigPayload):
         send_telegram_sync,
         f"🏛️ <b>HKY-AI v18 ADAPTIVE ENGINE ONLINE</b>\n"
         f"📈 Min Profit Floor (+6%–10%) → Unlimited Velocity Runner\n"
-        f"🔄 Auto Trend-Reversal & Opposite-Leg Flip Active\n"
+        f"🔄 Auto Trend-Reversal & Server-to-App Sync Active\n"
         f"📰 News ({news['bias']}): {news['headline'][:85]}\n🕒 {ist_str}"
     )
 

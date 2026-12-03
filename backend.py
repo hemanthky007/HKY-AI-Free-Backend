@@ -2,22 +2,23 @@ import os
 import time
 import json
 import math
+import calendar
 import urllib.request
 import urllib.parse
 import http.cookiejar
 import xml.etree.ElementTree as ET
 import asyncio
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 import yfinance as yf
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="HKY-AI v18 — Adaptive Reversal, News & Server-Synced Engine")
+app = FastAPI(title="HKY-AI v19 — Future-Ready Auto-Expiry Multi-Asset Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
-MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDM", "SILVERM", "COPPERM", "COPPER", "ALUMINI", "ZINCMINI"}
+MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDGUINEA", "SILVERMIC", "ALUMINI"}
 
 NSE_FNO_UNIVERSE = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BEL", "HAL",
@@ -28,18 +29,33 @@ NSE_FNO_UNIVERSE = [
 ]
 
 BG_BASE_INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"]
-BG_MCX_LIST = ["CRUDEOILM", "GOLDM", "SILVERM", "NATGASMINI", "COPPERM", "ALUMINI"]
+BG_MCX_LIST = ["CRUDEOILM", "NATGASMINI", "GOLDGUINEA", "SILVERMIC", "ALUMINI"]
 
 SYMBOL_MAP = {
     "NIFTY": ("^NSEI", 1.0), "BANKNIFTY": ("^NSEBANK", 1.0), "SENSEX": ("^BSESN", 1.0),
     "CRUDEOILM": ("CL=F", "INR"), "NATGASMINI": ("NG=F", "INR"),
-    "GOLDM": ("GC=F", "GOLD10G"), "SILVERM": ("SI=F", "SILVER1KG"),
-    "COPPERM": ("HG=F", "COPPER1KG"), "COPPER": ("HG=F", "COPPER1KG"),
-    "ALUMINI": ("ALI=F", "ALUM1KG"), "ZINCMINI": ("ZNC=F", "ALUM1KG"),
+    "GOLDGUINEA": ("GC=F", "GOLD8G"), "SILVERMIC": ("SI=F", "SILVER1KG"),
+    "ALUMINI": ("ALI=F", "ALUM1KG"),
 }
 
-LOT_SIZES = {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20}
-STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
+LOT_SIZES = {
+    "NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20, "FINNIFTY": 60, "MIDCPNIFTY": 120,
+    "RELIANCE": 500, "TCS": 175, "HDFCBANK": 550, "ICICIBANK": 700, "INFY": 400,
+    "SBIN": 750, "BEL": 2850, "HAL": 150, "RVNL": 1375, "ADANIPORTS": 475,
+    "ADANIENT": 300, "BAJAJ-AUTO": 75, "M&M": 200, "TATAMOTORS": 550, "LT": 175,
+    "AXISBANK": 625, "KOTAKBANK": 400, "SUNPHARMA": 350, "POWERGRID": 1900,
+    "NTPC": 1500, "TATASTEEL": 5500, "BHEL": 2625, "TRENT": 100, "INDIGO": 150,
+    "DLF": 825, "ASIANPAINT": 250, "TITAN": 175, "BAJFINANCE": 750, "IRFC": 4250,
+}
+STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100, "FINNIFTY": 50, "MIDCPNIFTY": 25}
+
+# Fixed annual + known NSE/BSE holidays for automatic prior-day expiry rollback
+FIXED_ANNUAL_HOLIDAYS = {(1, 26), (5, 1), (8, 15), (10, 2), (12, 25)}
+DATED_HOLIDAYS = {
+    "2026-12-25", "2027-01-26", "2027-03-08", "2027-03-22", "2027-03-26",
+    "2027-04-14", "2027-04-15", "2027-05-01", "2027-08-15", "2027-10-02",
+    "2027-10-29", "2027-11-15", "2027-12-25",
+}
 
 TG_CONFIG = {
     "token": os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
@@ -57,8 +73,10 @@ SENTIMENT_CACHE = {
     "usdinr": 93.0, "crude": 95.0, "sp500_chg": 0.0, "nikkei_chg": 0.0, "pcr_nifty": 0.85,
 }
 NEWS_CACHE = {"updated_at": 0.0, "score": 0, "bias": "NEUTRAL", "headline": "Monitoring live market feeds", "items": []}
-REGIME_5Y_CACHE = {}
+LAST_GOOD_PRICES = {}
+LAST_FETCH_TS = 0.0
 NSE_CHAIN_CACHE = {}
+NSE_EXPIRY_CACHE = {}
 MOVERS_CACHE = {"updated_at": 0.0, "list": [], "top_keys": ["EQ_BEL", "EQ_TCS", "EQ_ADANIPORTS", "EQ_RELIANCE"]}
 CUSTOM_WATCHED_OPTIONS = set()
 CANDLE_BUFFERS, OHLC_HISTORY, LAST_SIGNAL_TS, SERVER_POSITIONS, LATEST_METRICS, LATEST_SCAN_SNAPSHOT = {}, {}, {}, {}, {}, {}
@@ -81,30 +99,138 @@ class ConfigPayload(BaseModel):
 def get_ist_now():
     return datetime.now(IST)
 
+def is_trading_holiday(d: date) -> bool:
+    if d.weekday() >= 5:
+        return True
+    if (d.month, d.day) in FIXED_ANNUAL_HOLIDAYS:
+        return True
+    return d.isoformat() in DATED_HOLIDAYS
+
+def adjust_for_holiday(d: date) -> date:
+    cur = d
+    for _ in range(7):
+        if not is_trading_holiday(cur):
+            return cur
+        cur -= timedelta(days=1)
+    return cur
+
+def last_weekday_of_month(year: int, month: int, target_wd: int) -> date:
+    last_day = calendar.monthrange(year, month)[1]
+    d = date(year, month, last_day)
+    offset = (d.weekday() - target_wd) % 7
+    return adjust_for_holiday(d - timedelta(days=offset))
+
+def get_upcoming_expiries(underlying: str, ref_dt: datetime, count: int = 4) -> list:
+    """Computes future-ready weekly/monthly NSE & BSE expiries with automatic holiday rollback."""
+    u = underlying.upper()
+    live_list = NSE_EXPIRY_CACHE.get(u, [])
+    if live_list:
+        valid = []
+        for exp_s in live_list:
+            try:
+                ed = datetime.strptime(exp_s, "%d %b %y").date()
+                if ed > ref_dt.date() or (ed == ref_dt.date() and (ref_dt.hour < 15 or (ref_dt.hour == 15 and ref_dt.minute < 30))):
+                    valid.append(exp_s)
+            except Exception:
+                continue
+        if valid:
+            return valid[:count]
+
+    results = []
+    cur_date = ref_dt.date()
+    past_close = ref_dt.hour > 15 or (ref_dt.hour == 15 and ref_dt.minute >= 30)
+
+    if u in ("NIFTY", "SENSEX"):
+        target_wd = 3 if u == "SENSEX" else 1  # Thursday for BSE Sensex, Tuesday for NSE Nifty
+        days_ahead = (target_wd - cur_date.weekday()) % 7
+        cand = cur_date + timedelta(days=days_ahead)
+        for _ in range(count + 2):
+            adj = adjust_for_holiday(cand)
+            if adj > cur_date or (adj == cur_date and not past_close):
+                s = adj.strftime("%d %b %y").upper()
+                if s not in results:
+                    results.append(s)
+            cand += timedelta(days=7)
+            if len(results) >= count:
+                break
+    else:
+        # BANKNIFTY, FINNIFTY, MIDCPNIFTY & ALL NSE Equity Stock Options -> Last Tuesday of month
+        target_wd = 3 if u == "BANKEX" else 1
+        y, m = cur_date.year, cur_date.month
+        for _ in range(count + 2):
+            adj = last_weekday_of_month(y, m, target_wd)
+            if adj > cur_date or (adj == cur_date and not past_close):
+                s = adj.strftime("%d %b %y").upper()
+                if s not in results:
+                    results.append(s)
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+            if len(results) >= count:
+                break
+    return results
+
+def get_active_expiry(underlying: str, ref_dt: datetime) -> str:
+    exps = get_upcoming_expiries(underlying, ref_dt, 1)
+    return exps[0] if exps else ref_dt.strftime("%d %b %y").upper()
+
+def get_mcx_active_expiry(sym: str, ref_dt: datetime) -> date:
+    months = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    y, m = ref_dt.year, ref_dt.month
+    if sym == "SILVERMIC":
+        cycle = [2, 4, 6, 8, 11]
+        target_m = next((cm for cm in cycle if cm > m or (cm == m and ref_dt.day <= 22)), 2)
+        target_y = y + (1 if target_m < m else 0)
+        last_d = calendar.monthrange(target_y, target_m)[1]
+        return adjust_for_holiday(date(target_y, target_m, min(26, last_d)))
+    cutoff = 15 if sym == "CRUDEOILM" else 24
+    if ref_dt.day > cutoff:
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    target_day = 18 if sym == "CRUDEOILM" else (27 if sym == "NATGASMINI" else calendar.monthrange(y, m)[1])
+    return adjust_for_holiday(date(y, m, min(target_day, calendar.monthrange(y, m)[1])))
+
+def get_stock_strike_step(spot: float, underlying: str) -> float:
+    u = underlying.upper()
+    if u in STRIKE_STEPS:
+        return float(STRIKE_STEPS[u])
+    if spot < 300: return 5.0
+    if spot < 600: return 10.0
+    if spot < 1500: return 20.0
+    if spot < 3500: return 50.0
+    if spot < 8000: return 100.0
+    return 200.0
+
 def is_mcx_evening_window(ist_dt: datetime) -> bool:
     if ist_dt.weekday() >= 5: return False
     mins = ist_dt.hour * 60 + ist_dt.minute
     return (15 * 60 + 30) <= mins <= (23 * 60 + 35) if TG_CONFIG["mcx_after_close_only"] else (9 * 60) <= mins <= (23 * 60 + 35)
 
-def get_active_expiry(underlying: str, ref_dt: datetime) -> str:
-    if underlying == "BANKNIFTY":
-        return "29 DEC 26" if ref_dt.date() <= datetime(2026, 12, 29).date() else "26 JAN 27"
-    target_wd = 3 if underlying == "SENSEX" else 1
-    days_ahead = (target_wd - ref_dt.weekday()) % 7
-    if days_ahead == 0 and (ref_dt.hour > 15 or (ref_dt.hour == 15 and ref_dt.minute >= 30)):
-        days_ahead = 7
-    return (ref_dt + timedelta(days=days_ahead)).strftime("%d %b %y").upper()
-
 def build_dynamic_atm_options(prices: dict, ist_now: datetime) -> list:
-    n_atm = int(round(prices.get("NIFTY", 25650.0) / 50.0) * 50)
-    s_atm = int(round(prices.get("SENSEX", 83450.0) / 100.0) * 100)
-    b_atm = int(round(prices.get("BANKNIFTY", 63800.0) / 100.0) * 100)
-    n_exp, s_exp, b_exp = get_active_expiry("NIFTY", ist_now), get_active_expiry("SENSEX", ist_now), get_active_expiry("BANKNIFTY", ist_now)
-    auto_opts = [
-        f"OPT|NIFTY|{n_exp}|{n_atm}|CE", f"OPT|NIFTY|{n_exp}|{n_atm}|PE",
-        f"OPT|SENSEX|{s_exp}|{s_atm}|CE", f"OPT|SENSEX|{s_exp}|{s_atm}|PE",
-        f"OPT|BANKNIFTY|{b_exp}|{b_atm}|CE", f"OPT|BANKNIFTY|{b_exp}|{b_atm}|PE",
-    ]
+    auto_opts = []
+    # 1. Core Index ATM Options (NIFTY, SENSEX, BANKNIFTY)
+    for idx_sym, default_px in (("NIFTY", 25650.0), ("SENSEX", 83450.0), ("BANKNIFTY", 63800.0)):
+        spot = prices.get(idx_sym, default_px)
+        step = get_stock_strike_step(spot, idx_sym)
+        atm = int(round(spot / step) * step)
+        exp = get_active_expiry(idx_sym, ist_now)
+        auto_opts.append(f"OPT|{idx_sym}|{exp}|{atm}|CE")
+        auto_opts.append(f"OPT|{idx_sym}|{exp}|{atm}|PE")
+
+    # 2. Top 2 Active NSE Equity Stock Options (Monthly Last-Tuesday Expiry)
+    for eq_key in MOVERS_CACHE["top_keys"][:2]:
+        stk = eq_key.replace("EQ_", "")
+        spot = prices.get(eq_key)
+        if spot and spot > 0:
+            step = get_stock_strike_step(spot, stk)
+            atm = int(round(spot / step) * step)
+            exp = get_active_expiry(stk, ist_now)
+            auto_opts.append(f"OPT|{stk}|{exp}|{atm}|CE")
+            auto_opts.append(f"OPT|{stk}|{exp}|{atm}|PE")
+
     return list(dict.fromkeys(auto_opts + list(CUSTOM_WATCHED_OPTIONS)))
 
 def send_telegram_sync(html_text: str, token: str = "", chat_id: str = "") -> dict:
@@ -128,20 +254,19 @@ def parse_option_key(key: str):
     p = key.split("|")
     return {"underlying": p[1], "expiry": p[2], "strike": float(p[3]), "opt_type": p[4].upper()} if len(p) == 5 else None
 
-def opposite_option_key(key: str):
-    opt = parse_option_key(key)
-    if not opt: return None
-    opp = "PE" if opt["opt_type"] == "CE" else "CE"
-    return f"OPT|{opt['underlying']}|{opt['expiry']}|{int(opt['strike'])}|{opp}"
-
 def format_display_name(key: str) -> str:
     opt = parse_option_key(key)
-    if opt: return f"{opt['underlying']} {int(opt['strike'])} {opt['opt_type']} ({opt['expiry']})"
-    if key == "COPPERM": return "MCX: COPPER (2500 kg)"
-    return f"MCX: {key}" if key in MCX_SYMBOLS else key.replace("EQ_", "NSE: ")
+    if opt:
+        return f"{opt['underlying']} {int(opt['strike'])} {opt['opt_type']} ({opt['expiry']})"
+    if key in MCX_SYMBOLS:
+        exp_d = get_mcx_active_expiry(key, get_ist_now())
+        tag = exp_d.strftime("%d %b %y").upper()
+        units = {"CRUDEOILM": "10 bbl", "NATGASMINI": "250", "GOLDGUINEA": "8g", "SILVERMIC": "1kg", "ALUMINI": "1 MT"}
+        return f"MCX: {key} {tag} FUT ({units.get(key, '1L')})"
+    return key.replace("EQ_", "NSE: ")
 
 def to_groww_symbol(opt_meta: dict) -> str:
-    exch = "BSE" if opt_meta["underlying"] == "SENSEX" else "NSE"
+    exch = "BSE" if opt_meta["underlying"] in ("SENSEX", "BANKEX") else "NSE"
     return f"{exch}_{opt_meta['underlying']}{opt_meta['expiry'].replace(' ', '').upper()}{int(opt_meta['strike'])}{opt_meta['opt_type']}"
 
 def fetch_live_news_sync() -> dict:
@@ -153,7 +278,7 @@ def fetch_live_news_sync() -> dict:
         "https://news.google.com/rss/search?q=Nifty+OR+Sensex+OR+RBI+OR+MCX+India&hl=en-IN&gl=IN&ceid=IN:en",
     ]
     items, total_score = [], 0
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; HKY-AI/18.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; HKY-AI/19.0)"}
     for url in feeds:
         try:
             req = urllib.request.Request(url, headers=headers)
@@ -176,27 +301,6 @@ def fetch_live_news_sync() -> dict:
         NEWS_CACHE.update({"updated_at": now, "score": clamped, "bias": bias, "headline": items[0]["title"], "items": items[:8]})
     return NEWS_CACHE
 
-def seed_5y_regime_sync(sym: str):
-    base = parse_option_key(sym)["underlying"] if sym.startswith("OPT|") else sym
-    if base in REGIME_5Y_CACHE:
-        return REGIME_5Y_CACHE[base]
-    try:
-        yf_sym, mode = resolve_symbol(base)
-        df = yf.Ticker(yf_sym).history(period="5y", interval="1d")
-        if df.empty or len(df) < 60:
-            return {"trend_5y": "NEUTRAL", "dma200": 0.0, "hist_vol_pct": 1.0}
-        usdinr = SENTIMENT_CACHE["usdinr"]
-        closes = [convert_price(float(x), mode, usdinr) for x in df["Close"].dropna().tolist()]
-        dma200 = round(sum(closes[-200:]) / min(200, len(closes)), 2)
-        dma50 = round(sum(closes[-50:]) / min(50, len(closes)), 2)
-        daily_moves = [abs(closes[i] - closes[i - 1]) / max(closes[i - 1], 1.0) * 100.0 for i in range(-60, 0) if i > -len(closes)]
-        avg_daily_vol = round(sum(daily_moves) / max(1, len(daily_moves)), 2)
-        trend_5y = "BULLISH" if closes[-1] > dma200 and dma50 >= dma200 * 0.98 else ("BEARISH" if closes[-1] < dma200 else "NEUTRAL")
-        REGIME_5Y_CACHE[base] = {"trend_5y": trend_5y, "dma200": dma200, "dma50": dma50, "avg_daily_vol": avg_daily_vol}
-        return REGIME_5Y_CACHE[base]
-    except Exception:
-        return {"trend_5y": "NEUTRAL", "dma200": 0.0, "avg_daily_vol": 1.0}
-
 def fetch_groww_live_ltps(opt_keys: list) -> dict:
     token = GROWW_CONFIG["access_token"]
     if not token or not opt_keys: return {}
@@ -212,14 +316,28 @@ def fetch_groww_live_ltps(opt_keys: list) -> dict:
         return {}
 
 def fetch_nse_option_chain_ltps(underlying: str) -> dict:
-    if underlying not in ("NIFTY", "BANKNIFTY"): return {}
-    now, cached = time.time(), NSE_CHAIN_CACHE.get(underlying)
-    if cached and (now - cached["ts"] < 12): return cached["data"]
+    u = underlying.upper()
+    if u in ("SENSEX", "BANKEX") or u in MCX_SYMBOLS:
+        return {}
+    now, cached = time.time(), NSE_CHAIN_CACHE.get(u)
+    if cached and (now - cached["ts"] < 14):
+        return cached["data"]
     try:
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", "Accept": "application/json, text/plain, */*", "Referer": "https://www.nseindia.com/option-chain"}
         opener.open(urllib.request.Request("https://www.nseindia.com/option-chain", headers=headers), timeout=3).read()
-        raw = json.loads(opener.open(urllib.request.Request(f"https://www.nseindia.com/api/option-chain-indices?symbol={underlying}", headers=headers), timeout=4).read().decode("utf-8"))
+        endpoint = "option-chain-indices" if u in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") else "option-chain-equities"
+        raw = json.loads(opener.open(urllib.request.Request(f"https://www.nseindia.com/api/{endpoint}?symbol={urllib.parse.quote(u)}", headers=headers), timeout=4).read().decode("utf-8"))
+
+        live_exps = []
+        for raw_e in raw.get("records", {}).get("expiryDates", []):
+            try:
+                live_exps.append(datetime.strptime(raw_e, "%d-%b-%Y").strftime("%d %b %y").upper())
+            except Exception:
+                continue
+        if live_exps:
+            NSE_EXPIRY_CACHE[u] = live_exps
+
         lookup, tot_ce, tot_pe = {}, 0.0, 0.0
         for row in raw.get("records", {}).get("data", []):
             try:
@@ -229,12 +347,13 @@ def fetch_nse_option_chain_ltps(underlying: str) -> dict:
             strike = int(row.get("strikePrice", 0))
             for side in ("CE", "PE"):
                 if side in row and row[side].get("lastPrice", 0) > 0:
-                    lookup[f"OPT|{underlying}|{exp_key}|{strike}|{side}"] = round(float(row[side]["lastPrice"]), 2)
+                    lookup[f"OPT|{u}|{exp_key}|{strike}|{side}"] = round(float(row[side]["lastPrice"]), 2)
                     if side == "CE": tot_ce += float(row[side].get("openInterest", 0) or 0)
                     else: tot_pe += float(row[side].get("openInterest", 0) or 0)
-        if underlying == "NIFTY" and tot_ce > 0:
+        if u == "NIFTY" and tot_ce > 0:
             SENTIMENT_CACHE["pcr_nifty"] = round(tot_pe / tot_ce, 2)
-        if lookup: NSE_CHAIN_CACHE[underlying] = {"ts": now, "data": lookup}
+        if lookup:
+            NSE_CHAIN_CACHE[u] = {"ts": now, "data": lookup}
         return lookup
     except Exception:
         return cached["data"] if cached else {}
@@ -253,10 +372,11 @@ def black76_greeks(spot: float, strike: float, opt_type: str, dte_days: float, u
     if spot <= 0 or strike <= 0:
         return {"price": 10.0, "delta": 0.5, "gamma": 0.001, "theta": -8.0, "vega": 5.0, "iv": 14.0}
     T, r = max(dte_days, 0.06) / 365.0, 0.065
-    q = 0.011 if underlying in ("NIFTY", "SENSEX") else 0.008
+    is_idx = underlying in ("NIFTY", "SENSEX", "BANKNIFTY", "FINNIFTY")
+    q = 0.011 if is_idx else 0.006
     F = spot * math.exp((r - q) * T)
-    base_vix = (vix_pct / 100.0) * (1.05 if underlying == "BANKNIFTY" else 1.0)
-    term_f = 1.02 if dte_days <= 1.5 else (0.87 if dte_days <= 10.0 else 0.94)
+    base_vix = (vix_pct / 100.0) * (1.0 if underlying in ("NIFTY", "SENSEX") else (1.06 if underlying == "BANKNIFTY" else 1.65))
+    term_f = 1.02 if dte_days <= 1.5 else (0.90 if dte_days <= 12.0 else 0.96)
     m = (strike - F) / max(F, 1.0)
     iv = max(0.08, min(1.30, base_vix * term_f * max(0.88, min(1.24, 1.0 - 0.22 * m + 2.0 * m * m))))
     sqrt_t = math.sqrt(T)
@@ -301,30 +421,45 @@ def resolve_symbol(key: str):
 
 def convert_price(val: float, mode, usdinr: float) -> float:
     if mode == "INR": return round(val * usdinr, 2)
-    if mode == "GOLD10G": return round((val / 31.1035) * 10 * usdinr, 2)
+    if mode == "GOLD8G": return round((val / 31.1035) * 8 * usdinr, 2)
     if mode == "SILVER1KG": return round((val / 31.1035) * 1000 * usdinr, 2)
-    if mode == "COPPER1KG": return round(val * 2.20462 * usdinr, 2)
     if mode == "ALUM1KG": return round((val / 1000.0) * usdinr, 2)
     return round(val, 2)
 
 def fetch_batch_ltps_sync(symbols: list, usdinr: float) -> dict:
+    global LAST_FETCH_TS
     if not symbols: return {}
+    now = time.time()
+    if (now - LAST_FETCH_TS < 3.5) and LAST_GOOD_PRICES and all(s in LAST_GOOD_PRICES for s in symbols):
+        return {s: LAST_GOOD_PRICES[s] for s in symbols}
+
     yf_to_orig = {}
     for sym in symbols:
         yf_sym, mode = resolve_symbol(sym)
         yf_to_orig.setdefault(yf_sym, []).append((sym, mode))
-    tickers, prices = list(yf_to_orig.keys()), {}
+
+    tickers = list(yf_to_orig.keys())
+    prices = {s: LAST_GOOD_PRICES[s] for s in symbols if s in LAST_GOOD_PRICES}
     try:
         df = yf.download(tickers, period="1d", interval="1m", group_by="ticker", progress=False, threads=True)
         for yf_sym, mappings in yf_to_orig.items():
+            raw = None
             try:
                 s = df["Close"].dropna() if len(tickers) == 1 else df[yf_sym]["Close"].dropna()
-                if len(s) > 0:
-                    raw = float(s.iloc[-1])
-                    for orig, mode in mappings:
-                        prices[orig] = round(raw, 2) if mode == 1.0 else convert_price(raw, mode, usdinr)
+                if len(s) > 0: raw = float(s.iloc[-1])
             except Exception:
-                continue
+                pass
+            if not raw or raw <= 0:
+                try:
+                    raw = float(yf.Ticker(yf_sym).fast_info["lastPrice"])
+                except Exception:
+                    raw = None
+            if raw and raw > 0:
+                for orig, mode in mappings:
+                    px = round(raw, 2) if mode == 1.0 else convert_price(raw, mode, usdinr)
+                    prices[orig] = px
+                    LAST_GOOD_PRICES[orig] = px
+        LAST_FETCH_TS = now
     except Exception:
         pass
     return prices
@@ -434,8 +569,6 @@ def detect_chart_pattern(hist: list, live_c: dict, vwap: float, vel_2m: float, i
     prev = hist[-1]
     prev2 = hist[-2] if len(hist) >= 2 else prev
     body = live_c["close"] - live_c["open"]
-    l_wick = min(live_c["open"], live_c["close"]) - live_c["low"]
-    u_wick = live_c["high"] - max(live_c["open"], live_c["close"])
     rec_hi = max(c["high"] for c in hist[-10:])
     rec_lo = min(c["low"] for c in hist[-10:])
 
@@ -443,32 +576,13 @@ def detect_chart_pattern(hist: list, live_c: dict, vwap: float, vel_2m: float, i
         return f"Velocity Buying Surge (+{vel_2m}% in 2m)", "BULL"
     if not is_opt and vel_2m <= -0.45:
         return f"Velocity Selling Breakdown ({vel_2m}% in 2m)", "BEAR"
-
-    inside_bar = prev["high"] <= prev2["high"] and prev["low"] >= prev2["low"]
-    if inside_bar and live_c["close"] > prev["high"]:
-        return "Volatility Squeeze Breakout (Inside Bar)", "BULL"
-    if inside_bar and live_c["close"] < prev["low"]:
-        return "Volatility Squeeze Breakdown (Inside Bar)", "BEAR"
-
-    if live_c["close"] > rec_hi and body > 0:
-        return f"Range Breakout > ₹{rec_hi:.1f}", "BULL"
-    if live_c["close"] < rec_lo and body < 0:
-        return f"Range Breakdown < ₹{rec_lo:.1f}", "BEAR"
-
-    if body > 0 and prev["close"] < prev["open"] and live_c["close"] >= prev["open"]:
-        return "Bullish Engulfing Reversal", "BULL"
-    if body < 0 and prev["close"] > prev["open"] and live_c["close"] <= prev["open"]:
-        return "Bearish Engulfing Reversal", "BEAR"
-    if l_wick > abs(body) * 1.4 and body >= 0:
-        return "Demand Pin-Bar (Hammer)", "BULL"
-    if u_wick > abs(body) * 1.4 and body <= 0:
-        return "Supply Pin-Bar (Shooting Star)", "BEAR"
-
-    if prev["close"] <= vwap and live_c["close"] > vwap:
-        return "VWAP Institutional Reclaim", "BULL"
-    if prev["close"] >= vwap and live_c["close"] < vwap:
-        return "VWAP Rejection Breakdown", "BEAR"
-
+    if prev["high"] <= prev2["high"] and prev["low"] >= prev2["low"]:
+        if live_c["close"] > prev["high"]: return "Volatility Squeeze Breakout", "BULL"
+        if live_c["close"] < prev["low"]: return "Volatility Squeeze Breakdown", "BEAR"
+    if live_c["close"] > rec_hi and body > 0: return f"Range Breakout > ₹{rec_hi:.1f}", "BULL"
+    if live_c["close"] < rec_lo and body < 0: return f"Range Breakdown < ₹{rec_lo:.1f}", "BEAR"
+    if prev["close"] <= vwap and live_c["close"] > vwap: return "VWAP Institutional Reclaim", "BULL"
+    if prev["close"] >= vwap and live_c["close"] < vwap: return "VWAP Rejection Breakdown", "BEAR"
     return ("Trend Continuation", "BULL" if body >= 0 else "BEAR")
 
 def seed_symbol_history_sync(sym: str):
@@ -510,26 +624,10 @@ def adaptive_analysis_score(sym: str, hist: list, live_c: dict, is_opt: bool, is
     opt_meta = parse_option_key(sym)
     eff_news = -news_sc if (opt_meta and opt_meta["opt_type"] == "PE") else news_sc
 
-    bull_w = (
-        (0.20 if (htf_bias == "BULLISH" or spike_detected) else 0.0)
-        + (0.18 if (ltp > ema9 and ema9 >= ema21 * 0.999) else 0.0)
-        + (0.16 if ltp >= vwap else 0.0)
-        + (0.14 if st_bias == "BULLISH" else 0.0)
-        + (0.14 if (52 <= rsi14 <= 86 and rsi14 >= rsi_prev - 1.0) else 0.0)
-        + (0.10 if (pat_dir == "BULL" and (strong_candle or spike_detected)) else 0.0)
-        + (0.08 if (eff_news >= 0 or delta_ok) else 0.0)
-    )
-    bear_w = (
-        (0.20 if (htf_bias == "BEARISH" or (spike_detected and vel_2m < 0)) else 0.0)
-        + (0.18 if (ltp < ema9 and ema9 <= ema21 * 1.001) else 0.0)
-        + (0.16 if ltp <= vwap else 0.0)
-        + (0.14 if st_bias == "BEARISH" else 0.0)
-        + (0.14 if (14 <= rsi14 <= 48 and rsi14 <= rsi_prev + 1.0) else 0.0)
-        + (0.10 if (pat_dir == "BEAR" and (strong_candle or spike_detected)) else 0.0)
-        + (0.08 if (eff_news <= 0 or delta_ok) else 0.0)
-    )
-
+    bull_w = (0.20 if (htf_bias == "BULLISH" or spike_detected) else 0.0) + (0.18 if (ltp > ema9 and ema9 >= ema21 * 0.999) else 0.0) + (0.16 if ltp >= vwap else 0.0) + (0.14 if st_bias == "BULLISH" else 0.0) + (0.14 if (52 <= rsi14 <= 86 and rsi14 >= rsi_prev - 1.0) else 0.0) + (0.10 if (pat_dir == "BULL" and (strong_candle or spike_detected)) else 0.0) + (0.08 if (eff_news >= 0 or delta_ok) else 0.0)
+    bear_w = (0.20 if (htf_bias == "BEARISH" or (spike_detected and vel_2m < 0)) else 0.0) + (0.18 if (ltp < ema9 and ema9 <= ema21 * 1.001) else 0.0) + (0.16 if ltp <= vwap else 0.0) + (0.14 if st_bias == "BEARISH" else 0.0) + (0.14 if (14 <= rsi14 <= 48 and rsi14 <= rsi_prev + 1.0) else 0.0) + (0.10 if (pat_dir == "BEAR" and (strong_candle or spike_detected)) else 0.0) + (0.08 if (eff_news <= 0 or delta_ok) else 0.0)
     bull_sc, bear_sc = min(99, int(round(bull_w * 100))), min(99, int(round(bear_w * 100)))
+
     sl_dist = round(max(eff_atr * (2.2 if is_opt else 1.8), ltp * (0.14 if is_opt else 0.009)), 2)
     min_tgt = round(max(eff_atr * 2.0, ltp * (0.10 if is_opt else 0.011)), 2)
 
@@ -594,13 +692,6 @@ def evaluate_signal(sym: str, ltp: float, now_sec: int, ist_now: datetime, greek
 
 def build_telegram_card(sig: dict, time_str: str, title_prefix: str = "HKY-AI SIGNAL") -> str:
     hdr = "⚡ F&O OPTIONS" if sig["segment"] == "FNO" else ("🪙 MCX COMMODITIES" if sig["segment"] == "MCX" else "📈 NSE EQUITY")
-    opt, qty_line = parse_option_key(sig["symbol"]), ""
-    if opt:
-        lot = LOT_SIZES.get(opt["underlying"], 50)
-        lc = max(sig["price"] * lot, 1)
-        lots = max(1, int(TG_CONFIG["max_trade_cap"] // lc))
-        cap_used = int(lc * lots)
-        qty_line = f"📦 <b>Size:</b> {lots} Lot ({lots * lot} Qty) • Capital: ₹{cap_used:,} (Min Lock: +₹{int(cap_used*0.06):,}–₹{int(cap_used*0.10):,})\n"
     g = sig.get("greeks") or {}
     g_line = f"📐 <b>Greeks:</b> Δ {g['delta']} | Θ {g['theta']}/d | IV {g['iv']}%\n" if "delta" in g else ""
     return (
@@ -609,8 +700,8 @@ def build_telegram_card(sig: dict, time_str: str, title_prefix: str = "HKY-AI SI
         f"🟢 <b>Action:</b> {sig['action']} @ <b>₹{sig['price']}</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"🎯 <b>Min Target Milestone:</b> ₹{sig['target']} → <b>Unlimited Runner Trail</b>\n"
         f"🛡️ <b>Initial Stop-Loss:</b> ₹{sig['sl']}\n━━━━━━━━━━━━━━━━━━\n"
-        f"{qty_line}{g_line}"
-        f"📊 <b>Tech:</b> 15m {sig['htf_trend']} | ST {sig['supertrend']} | VWAP ₹{sig['vwap']} | RSI {sig['rsi']} | 2m Vel {sig.get('vel_2m',0):+.1f}%\n"
+        f"{g_line}"
+        f"📊 <b>Tech:</b> 15m {sig['htf_trend']} | ST {sig['supertrend']} | VWAP ₹{sig['vwap']} | RSI {sig['rsi']}\n"
         f"🧠 <b>Pattern:</b> {sig['pattern']}\n"
         f"📰 <b>News ({NEWS_CACHE['bias']}):</b> {NEWS_CACHE['headline'][:85]}\n🕒 {time_str}"
     )
@@ -672,13 +763,11 @@ async def manage_server_positions(prices: dict, signals: list):
         if pos["floor_stage"] < 3 and gain_pct >= fl2_th:
             pos["floor_stage"], pos["runner_mode"], pos["sl_breaches"] = 3, True, 0
             pos["sl"] = round(pos["entry"] * (1 - fl2_lk / 100.0) if is_short else pos["entry"] * (1 + fl2_lk / 100.0), 2)
-            await notify_telegram(f"🚀 <b>UNLIMITED RUNNER MODE ACTIVE (+{gain_pct:.1f}%)</b>\n📌 <b>{pos['name']}</b> @ <b>₹{ltp}</b>\n🔒 Profit Floor Locked (+{fl2_lk}%): <b>₹{pos['sl']}</b> • Riding upside with dynamic trail\n🕒 {time_str}")
+            await notify_telegram(f"🚀 <b>UNLIMITED RUNNER MODE ACTIVE (+{gain_pct:.1f}%)</b>\n📌 <b>{pos['name']}</b> @ <b>₹{ltp}</b>\n🔒 Profit Floor Locked (+{fl2_lk}%): <b>₹{pos['sl']}</b>\n🕒 {time_str}")
 
         if pos["runner_mode"]:
-            if is_opt and peak_pct >= 90.0:
-                new_sl = round(pos["entry"] + peak_pts * 0.82, 2)
-            elif is_opt and peak_pct >= 45.0:
-                new_sl = round(pos["entry"] + peak_pts * 0.72, 2)
+            if is_opt and peak_pct >= 90.0: new_sl = round(pos["entry"] + peak_pts * 0.82, 2)
+            elif is_opt and peak_pct >= 45.0: new_sl = round(pos["entry"] + peak_pts * 0.72, 2)
             else:
                 trail_frac = 0.085 if (is_opt and vel_2m >= 4.0) else (0.06 if is_opt else 0.0075)
                 new_sl = round(pos["peak"] * (1 + trail_frac) if is_short else pos["peak"] * (1 - trail_frac), 2)
@@ -696,35 +785,6 @@ async def manage_server_positions(prices: dict, signals: list):
             del SERVER_POSITIONS[sym]
             LAST_SIGNAL_TS[sym] = int(time.time())
             await notify_telegram(f"🔄 <b>EXIT — TREND REVERSAL DETECTED</b>\n📌 <b>{pos['name']}</b>\n💵 Entry: ₹{pos['entry']} → Exit: <b>₹{ltp}</b> ({pts:+.2f} pts / {gain_pct:+.1f}%)\n🕒 {time_str}")
-
-            if is_opt:
-                opp_key = opposite_option_key(sym)
-                opp_nn = LATEST_METRICS.get(opp_key, {})
-                opp_px = prices.get(opp_key)
-                if opp_key and opp_px and opp_nn.get("bull_score", 0) >= (TG_CONFIG["min_score"] - 4):
-                    flip_sig = {
-                        "symbol": opp_key, "segment": "FNO", "name": format_display_name(opp_key), "action": "BUY",
-                        "price": opp_px, "sl": round(max(1.0, opp_px - opp_nn["sl_dist"]), 2), "target": round(opp_px + opp_nn["t1_dist"], 2),
-                        "atr": opp_nn["atr"], "rsi": opp_nn["rsi"], "vwap": opp_nn["vwap"], "supertrend": opp_nn["supertrend"],
-                        "htf_trend": opp_nn["htf_trend"], "vel_2m": opp_nn.get("vel_2m", 0), "score": opp_nn["bull_score"],
-                        "pattern": f"Reversal Flip → {opp_nn.get('pattern', 'Momentum')}", "greeks": opp_nn.get("greeks", {}), "time": int(time.time()),
-                    }
-                    SERVER_POSITIONS[opp_key] = {"symbol": opp_key, "segment": "FNO", "name": flip_sig["name"], "action": "BUY", "entry": opp_px, "peak": opp_px, "entry_date": today_str, "entry_ts": int(time.time()), "sl": flip_sig["sl"], "target": flip_sig["target"], "atr": flip_sig["atr"], "rsi": flip_sig["rsi"], "score": flip_sig["score"], "pattern": flip_sig["pattern"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
-                    await notify_telegram(build_telegram_card(flip_sig, time_str, "REVERSAL FLIP — BUY"))
-            else:
-                new_act = "BUY" if is_short else "SHORT"
-                opp_sc = nn.get("bull_score", 0) if new_act == "BUY" else nn.get("bear_score", 0)
-                if opp_sc >= ((TG_CONFIG["mcx_min_score"] if is_mcx else TG_CONFIG["min_score"]) - 4):
-                    new_sl = round(max(1.0, ltp - nn["sl_dist"]) if new_act == "BUY" else ltp + nn["sl_dist"], 2)
-                    new_tg = round(ltp + nn["t1_dist"] if new_act == "BUY" else max(1.0, ltp - nn["t1_dist"]), 2)
-                    flip_sig = {
-                        "symbol": sym, "segment": pos["segment"], "name": pos["name"], "action": new_act, "price": ltp,
-                        "sl": new_sl, "target": new_tg, "atr": nn["atr"], "rsi": nn["rsi"], "vwap": nn["vwap"],
-                        "supertrend": nn["supertrend"], "htf_trend": nn["htf_trend"], "vel_2m": vel_2m, "score": opp_sc,
-                        "pattern": f"Reversal Flip → {nn.get('pattern', 'Momentum')}", "greeks": {}, "time": int(time.time()),
-                    }
-                    SERVER_POSITIONS[sym] = {"symbol": sym, "segment": pos["segment"], "name": pos["name"], "action": new_act, "entry": ltp, "peak": ltp, "entry_date": today_str, "entry_ts": int(time.time()), "sl": new_sl, "target": new_tg, "atr": nn["atr"], "rsi": nn["rsi"], "score": opp_sc, "pattern": flip_sig["pattern"], "floor_stage": 0, "runner_mode": False, "sl_breaches": 0}
-                    await notify_telegram(build_telegram_card(flip_sig, time_str, f"REVERSAL FLIP — {new_act}"))
             continue
 
         if (not is_short and ltp <= pos["sl"]) or (is_short and ltp >= pos["sl"]):
@@ -742,7 +802,13 @@ async def run_scan_cycle(active_sym: str = ""):
     sentiment = await asyncio.to_thread(fetch_global_sentiment_sync)
     news = await asyncio.to_thread(fetch_live_news_sync)
     movers_list = await asyncio.to_thread(scan_top_market_movers_sync)
-    base_targets = list(dict.fromkeys(BG_BASE_INDICES + BG_MCX_LIST + MOVERS_CACHE["top_keys"] + ([active_sym] if active_sym and not active_sym.startswith("OPT|") else [])))
+
+    active_base = ""
+    if active_sym:
+        opt_a = parse_option_key(active_sym)
+        active_base = opt_a["underlying"] if opt_a else active_sym
+
+    base_targets = list(dict.fromkeys(BG_BASE_INDICES + BG_MCX_LIST + MOVERS_CACHE["top_keys"] + ([active_base] if active_base else [])))
     open_bases = [s for s in base_targets if check_market_open(s)[0]]
 
     if not open_bases:
@@ -754,8 +820,6 @@ async def run_scan_cycle(active_sym: str = ""):
     now_sec, signals, candles = int(time.time()), [], {}
 
     for sym, px in list(prices.items()):
-        if sym not in REGIME_5Y_CACHE:
-            await asyncio.to_thread(seed_5y_regime_sync, sym)
         if len(OHLC_HISTORY.get(sym, [])) < 16:
             await asyncio.to_thread(seed_symbol_history_sync, sym)
         candle, sig = evaluate_signal(sym, px, now_sec, ist_now)
@@ -766,18 +830,24 @@ async def run_scan_cycle(active_sym: str = ""):
     if active_sym.startswith("OPT|"):
         CUSTOM_WATCHED_OPTIONS.add(active_sym)
     opt_list = build_dynamic_atm_options(prices, ist_now)
+
     groww_ltps = await asyncio.to_thread(fetch_groww_live_ltps, opt_list) if GROWW_CONFIG["access_token"] else {}
-    nse_nifty = await asyncio.to_thread(fetch_nse_option_chain_ltps, "NIFTY") if any("|NIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
-    nse_bnf = await asyncio.to_thread(fetch_nse_option_chain_ltps, "BANKNIFTY") if any("|BANKNIFTY|" in k and k not in groww_ltps for k in opt_list) else {}
-    feed_source = "GROWW LIVE" if groww_ltps else ("NSE LIVE" if (nse_nifty or nse_bnf) else "LIVE STREAM")
+    nse_lookups = {}
+    underlyings_needed = {parse_option_key(k)["underlying"] for k in opt_list if parse_option_key(k) and k not in groww_ltps}
+    for u in underlyings_needed:
+        nse_lookups.update(await asyncio.to_thread(fetch_nse_option_chain_ltps, u))
+
+    feed_source = "GROWW LIVE" if groww_ltps else ("NSE LIVE" if nse_lookups else "LIVE STREAM")
 
     for opt_key in opt_list:
         opt_meta = parse_option_key(opt_key)
         if not opt_meta: continue
         if len(OHLC_HISTORY.get(opt_key, [])) < 16:
             await asyncio.to_thread(seed_symbol_history_sync, opt_key)
-        greeks = black76_greeks(prices.get(opt_meta["underlying"], 25650), opt_meta["strike"], opt_meta["opt_type"], days_to_expiry(opt_meta["expiry"], ist_now), opt_meta["underlying"], vix_pct)
-        opt_ltp = groww_ltps.get(opt_key) or nse_nifty.get(opt_key) or nse_bnf.get(opt_key) or greeks["price"]
+        u = opt_meta["underlying"]
+        spot_px = prices.get(u) or prices.get(f"EQ_{u}", 1000.0)
+        greeks = black76_greeks(spot_px, opt_meta["strike"], opt_meta["opt_type"], days_to_expiry(opt_meta["expiry"], ist_now), u, vix_pct)
+        opt_ltp = groww_ltps.get(opt_key) or nse_lookups.get(opt_key) or greeks["price"]
         prices[opt_key] = opt_ltp
         opt_c, opt_sig = evaluate_signal(opt_key, opt_ltp, now_sec, ist_now, greeks)
         candles[opt_key] = opt_c
@@ -787,7 +857,7 @@ async def run_scan_cycle(active_sym: str = ""):
     snap = {
         "type": "scan", "time": now_sec, "vix": vix_pct, "sentiment": sentiment, "news": news,
         "feed_source": feed_source, "mcx_window_active": is_mcx_evening_window(ist_now),
-        "atm_options": opt_list[:6], "movers": movers_list, "prices": prices,
+        "atm_options": opt_list[:10], "movers": movers_list, "prices": prices,
         "signals": signals, "server_positions": list(SERVER_POSITIONS.values()),
         "candles": candles, "metrics": LATEST_METRICS,
     }
@@ -801,7 +871,7 @@ async def background_autonomous_loop():
             if not CONNECTED_CLIENTS: await run_scan_cycle()
         except Exception:
             pass
-        await asyncio.sleep(3)
+        await asyncio.sleep(4)
 
 @app.on_event("startup")
 async def startup_event():
@@ -811,11 +881,23 @@ async def startup_event():
 def health():
     ist = get_ist_now()
     return {
-        "status": "online", "mode": "HKY_AI_ADAPTIVE_RUNNER_V18",
-        "sentiment": SENTIMENT_CACHE, "news": {"bias": NEWS_CACHE["bias"], "score": NEWS_CACHE["score"], "headline": NEWS_CACHE["headline"]},
+        "status": "online", "mode": "HKY_AI_FUTURE_READY_V19",
+        "expiries": {
+            "NIFTY": get_upcoming_expiries("NIFTY", ist, 3),
+            "BANKNIFTY": get_upcoming_expiries("BANKNIFTY", ist, 2),
+            "SENSEX": get_upcoming_expiries("SENSEX", ist, 3),
+            "STOCK_OPTIONS": get_upcoming_expiries("RELIANCE", ist, 2),
+        },
+        "sentiment": SENTIMENT_CACHE,
         "active_server_positions": len(SERVER_POSITIONS),
-        "mcx_evening_window_active": is_mcx_evening_window(ist), "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "mcx_evening_window_active": is_mcx_evening_window(ist),
+        "ist_time": ist.strftime("%Y-%m-%d %H:%M:%S IST"),
     }
+
+@app.get("/expiries")
+def list_expiries(underlying: str = "NIFTY"):
+    ist = get_ist_now()
+    return {"underlying": underlying.upper(), "expiries": get_upcoming_expiries(underlying, ist, 5)}
 
 @app.get("/news")
 async def get_live_news():
@@ -823,28 +905,34 @@ async def get_live_news():
 
 @app.get("/chain")
 async def get_option_chain(underlying: str = "NIFTY"):
-    u = underlying.upper() if underlying.upper() in ("NIFTY", "BANKNIFTY", "SENSEX") else "NIFTY"
-    ist, exp = get_ist_now(), get_active_expiry(u, get_ist_now())
-    spot = LATEST_SCAN_SNAPSHOT.get("prices", {}).get(u) or (await asyncio.to_thread(fetch_batch_ltps_sync, [u], SENTIMENT_CACHE["usdinr"])).get(u, 25650.0)
-    step, dte, vix = STRIKE_STEPS[u], days_to_expiry(exp, ist), SENTIMENT_CACHE["vix"]
+    u = underlying.upper().strip() or "NIFTY"
+    ist = get_ist_now()
+    nse_ltps = await asyncio.to_thread(fetch_nse_option_chain_ltps, u) if not GROWW_CONFIG["access_token"] else {}
+    exp = get_active_expiry(u, ist)
+
+    lookup_key = u if u in ("NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY") else f"EQ_{u}"
+    spot = LATEST_SCAN_SNAPSHOT.get("prices", {}).get(lookup_key) or (await asyncio.to_thread(fetch_batch_ltps_sync, [lookup_key], SENTIMENT_CACHE["usdinr"])).get(lookup_key, 1000.0)
+    step = get_stock_strike_step(spot, u)
+    dte, vix = days_to_expiry(exp, ist), SENTIMENT_CACHE["vix"]
     atm = int(round(spot / step) * step)
-    strikes = [atm + i * step for i in range(-4, 5)]
+    strikes = [int(atm + i * step) for i in range(-4, 5) if (atm + i * step) > 0]
     opt_keys = [f"OPT|{u}|{exp}|{k}|{s}" for k in strikes for s in ("CE", "PE")]
     groww_ltps = await asyncio.to_thread(fetch_groww_live_ltps, opt_keys) if GROWW_CONFIG["access_token"] else {}
-    nse_ltps = await asyncio.to_thread(fetch_nse_option_chain_ltps, u) if u in ("NIFTY", "BANKNIFTY") and not groww_ltps else {}
+
     rows, straddle = [], 0.0
     for k in strikes:
         ck, pk = f"OPT|{u}|{exp}|{k}|CE", f"OPT|{u}|{exp}|{k}|PE"
         cg, pg = black76_greeks(spot, k, "CE", dte, u, vix), black76_greeks(spot, k, "PE", dte, u, vix)
-        cl, pl = groww_ltps.get(ck) or nse_ltps.get(ck) or cg["price"], groww_ltps.get(pk) or nse_ltps.get(pk) or pg["price"]
+        cl = groww_ltps.get(ck) or nse_ltps.get(ck) or cg["price"]
+        pl = groww_ltps.get(pk) or nse_ltps.get(pk) or pg["price"]
         if k == atm: straddle = round(cl + pl, 2)
         rows.append({"strike": k, "is_atm": k == atm, "ce": {"key": ck, "ltp": cl, **cg}, "pe": {"key": pk, "ltp": pl, **pg}})
-    return {"underlying": u, "expiry": exp, "spot": round(spot, 2), "atm": atm, "lot_size": LOT_SIZES[u], "atm_straddle": straddle, "expected_move_pct": round((straddle / max(spot, 1.0)) * 100.0, 2), "pcr": SENTIMENT_CACHE["pcr_nifty"], "vix": vix, "rows": rows}
+    return {"underlying": u, "expiry": exp, "expiries": get_upcoming_expiries(u, ist, 4), "spot": round(spot, 2), "atm": atm, "lot_size": LOT_SIZES.get(u, 250), "atm_straddle": straddle, "expected_move_pct": round((straddle / max(spot, 1.0)) * 100.0, 2), "pcr": SENTIMENT_CACHE["pcr_nifty"], "vix": vix, "rows": rows}
 
 @app.get("/pulse")
 async def http_live_pulse(symbol: str = ""):
     if symbol.startswith("OPT|"): CUSTOM_WATCHED_OPTIONS.add(symbol)
-    snap = await run_scan_cycle(symbol) if (not LATEST_SCAN_SNAPSHOT or time.time() - LATEST_SCAN_SNAPSHOT.get("time", 0) > 2.0) else LATEST_SCAN_SNAPSHOT
+    snap = await run_scan_cycle(symbol) if (not LATEST_SCAN_SNAPSHOT or time.time() - LATEST_SCAN_SNAPSHOT.get("time", 0) > 2.5) else LATEST_SCAN_SNAPSHOT
     return snap or {"type": "market_closed", "sentiment": SENTIMENT_CACHE, "news": NEWS_CACHE, "server_positions": list(SERVER_POSITIONS.values())}
 
 @app.post("/telegram/test")
@@ -857,19 +945,20 @@ async def test_telegram(cfg: ConfigPayload):
     if cfg.capital > 0: TG_CONFIG["capital"] = cfg.capital
     if cfg.max_trade_cap > 0: TG_CONFIG["max_trade_cap"] = cfg.max_trade_cap
     if cfg.groww_token.strip(): GROWW_CONFIG["access_token"] = cfg.groww_token.strip()
-    news = await asyncio.to_thread(fetch_live_news_sync)
-    ist_str = get_ist_now().strftime("%d %b %Y, %I:%M %p IST")
+    ist = get_ist_now()
     return await asyncio.to_thread(
         send_telegram_sync,
-        f"🏛️ <b>HKY-AI v18 ADAPTIVE ENGINE ONLINE</b>\n"
-        f"📈 Min Profit Floor (+6%–10%) → Unlimited Velocity Runner\n"
-        f"🔄 Auto Trend-Reversal & Server-to-App Sync Active\n"
-        f"📰 News ({news['bias']}): {news['headline'][:85]}\n🕒 {ist_str}"
+        f"🏛️ <b>HKY-AI v19 FUTURE-READY ENGINE ONLINE</b>\n"
+        f"📅 Auto-Expiries Active: NIFTY ({get_active_expiry('NIFTY', ist)}) • SENSEX ({get_active_expiry('SENSEX', ist)}) • Stock Options ({get_active_expiry('RELIANCE', ist)})\n"
+        f"🕒 {ist.strftime('%d %b %Y, %I:%M %p IST')}"
     )
 
 @app.get("/history")
-def get_history(symbol: str = "OPT|NIFTY|08 DEC 26|25650|CE", interval: str = "5m"):
+def get_history(symbol: str = "", interval: str = "5m"):
     try:
+        if not symbol:
+            ist = get_ist_now()
+            symbol = f"OPT|NIFTY|{get_active_expiry('NIFTY', ist)}|25650|CE"
         opt_meta = parse_option_key(symbol)
         is_mcx = (opt_meta["underlying"] if opt_meta else symbol.replace("EQ_", "")) in MCX_SYMBOLS
         yf_sym, mode = resolve_symbol(symbol)
@@ -931,7 +1020,7 @@ async def live_stream(websocket: WebSocket):
                 if active_sym and active_sym in batch.get("candles", {}):
                     await websocket.send_json({"type": "tick", **batch["candles"][active_sym]})
                 await websocket.send_json(batch)
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(2.5)
             else:
                 await asyncio.sleep(4)
     except WebSocketDisconnect:

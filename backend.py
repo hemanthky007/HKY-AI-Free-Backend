@@ -10,7 +10,7 @@ try:
 except ImportError:
     pyotp = None
 
-app = FastAPI(title="HKY-AI v28 Pro — Hybrid Angel One Live Data + Groww Execution Engine")
+app = FastAPI(title="HKY-AI v28.2 Pro — Hybrid Angel One Live Data + Groww Execution Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -93,6 +93,8 @@ DAILY_RISK = {"date":"","realized_pnl":0.0,"shadow_pnl":0.0,"charges_paid":0.0,"
 CLOSED_AUDIT_LOG = []
 SENTIMENT_CACHE = {"updated_at":0.0,"score":0,"label":"NEUTRAL","vix":15.0,"usdinr":93.0,"crude":90.0,"pcr_nifty":0.90,"vol_pcr_nifty":1.0}
 NEWS_CACHE = {"updated_at":0.0,"score":0,"bias":"NEUTRAL","headline":"Monitoring live market feeds","items":[]}
+HISTORY_CACHE = {}
+HISTORY_CACHE_TTL = 55.0
 LAST_GOOD_PRICES, LAST_GOOD_VOLUMES, LAST_FETCH_TS = {}, {}, 0.0
 NSE_CHAIN_CACHE, NSE_VOL_CACHE, NSE_EXPIRY_CACHE = {}, {}, {}
 MOVERS_CACHE = {"updated_at":0.0,"list":[],"top_keys":["EQ_BEL","EQ_TCS","EQ_ADANIPORTS","EQ_RELIANCE"]}
@@ -358,7 +360,7 @@ def angel_search_token_sync(key: str):
             data=json.dumps({"exchange": exch, "searchscrip": query}).encode("utf-8"),
             headers=angel_headers(True), method="POST"
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         rows = body.get("data") or []
         for r in rows:
@@ -414,7 +416,7 @@ def fetch_angel_live_ltps_sync(keys: list) -> dict:
                 data=json.dumps({"mode": "FULL", "exchangeTokens": payload_ex}).encode("utf-8"),
                 headers=angel_headers(True), method="POST"
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=4.5) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             if body.get("errorcode") in ("AG8001", "AG8002"):
                 angel_login_sync(True)
@@ -462,7 +464,7 @@ def fetch_angel_candles_sync(key: str, interval: str = "5m") -> list:
             data=json.dumps(payload).encode("utf-8"),
             headers=angel_headers(True), method="POST"
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         if not body.get("status") or not isinstance(body.get("data"), list):
             return []
@@ -1046,11 +1048,9 @@ def evaluate_signal(sym: str, ltp: float, vol: float, now_sec: int, ist_now: dat
         return candle, None
     if is_opt and ltp < 10.0:
         return candle, None
-    # Expiry-day afternoon theta decay guard for OTM options
     if nn["is_otm_lotto"] and cur_min >= (13*60+30) and nn["adx"] < 28.0:
         return candle, None
     th = TG_CONFIG["mcx_min_score"] if is_mcx else TG_CONFIG["min_score"]
-    # Midday low-volume chop filter (12:30 - 13:45 IST)
     if not is_mcx and (12*60+30) <= cur_min <= (13*60+45):
         th = min(92, th + 4)
     if (now_sec - LAST_SIGNAL_TS.get(sym, 0)) < 300 or not nn["delta_ok"] or nn["vol_exhaustion"]:
@@ -1064,7 +1064,7 @@ def evaluate_signal(sym: str, ltp: float, vol: float, now_sec: int, ist_now: dat
         LAST_SIGNAL_TS[sym] = now_sec
     return candle, sig
 
-def build_telegram_card(sig: dict, time_str: str, prefix: str = "HKY-AI v28 SIGNAL", sizing: dict = None):
+def build_telegram_card(sig: dict, time_str: str, prefix: str = "HKY-AI v28.2 SIGNAL", sizing: dict = None):
     hdr = "⚡ F&O OPTIONS" if sig["segment"]=="FNO" else ("🪙 MCX COMMODITIES" if sig["segment"]=="MCX" else "📈 NSE EQUITY")
     sl_txt = (f"✅ <b>EXECUTED</b> • ₹{int(sizing['req_cap']):,}\n" if sizing["approved"] else f"⚠️ <b>REJECTED</b> ({sizing['reject_reason']})\n") if sizing else ""
     src_txt = f"📡 Feed: <b>{sig.get('price_source','ANGEL LIVE')}</b>\n"
@@ -1130,7 +1130,7 @@ async def manage_server_positions(prices: dict, signals: list):
             "mfe":0.0,"mae":0.0,"floor_stage":0,"runner_mode":False,"sl_breaches":0,"order_status":order_res.get("status","PAPER")
         }
         persist_runtime_state()
-        await notify_telegram(build_telegram_card(sig, time_str, "REJECTED — SHADOW" if is_shd else f"HKY-AI v28 {sig['action']}", sizing))
+        await notify_telegram(build_telegram_card(sig, time_str, "REJECTED — SHADOW" if is_shd else f"HKY-AI v28.2 {sig['action']}", sizing))
 
     for sym in list(SERVER_POSITIONS.keys()):
         pos = SERVER_POSITIONS[sym]
@@ -1286,7 +1286,7 @@ async def startup_event():
 @app.get("/ping")
 def health():
     return {
-        "status":"online","mode":"HKY_AI_PRO_V28_HYBRID",
+        "status":"online","mode":"HKY_AI_PRO_V28_2_HYBRID",
         "angel_connected":ANGEL_CONFIG["connected"],"angel_tokens_loaded":len(ANGEL_SCRIP_MAP["by_key"]),
         "angel_error":ANGEL_CONFIG["last_error"],
         "groww_ready":bool(GROWW_CONFIG["access_token"]),
@@ -1368,7 +1368,7 @@ async def test_telegram(cfg: ConfigPayload):
     persist_runtime_state()
 
     astatus = "✅ Angel One LIVE" if angel_res.get("ok") else f"⏳ Angel One: {angel_res.get('error','Pending')}"
-    tg_res = await asyncio.to_thread(send_telegram_sync, f"🏛️ <b>HKY-AI v28 HYBRID ONLINE</b>\n📡 {astatus}\n🛡️ Mode: Dry-Run (100% Real-Price Guard)\n🕒 {get_ist_now().strftime('%I:%M:%S %p IST')}")
+    tg_res = await asyncio.to_thread(send_telegram_sync, f"🏛️ <b>HKY-AI v28.2 HYBRID ONLINE</b>\n📡 {astatus}\n🛡️ Mode: Dry-Run (100% Real-Price Guard)\n🕒 {get_ist_now().strftime('%I:%M:%S %p IST')}")
     return {"ok": bool(tg_res.get("ok") or angel_res.get("ok")), "telegram": tg_res, "angel": angel_res}
 
 @app.get("/history")
@@ -1376,8 +1376,18 @@ def get_history(symbol: str = "", interval: str = "5m"):
     try:
         if not symbol:
             symbol = f"OPT|NIFTY|{get_active_expiry('NIFTY',get_ist_now())}|25950|CE"
-        om = parse_option_key(symbol); is_mcx = (om["underlying"] if om else symbol.replace("EQ_","")) in MCX_SYMBOLS
         viv = interval if interval in ["1m","2m","5m","15m","1h"] else "5m"
+        cache_k = f"{symbol}_{viv}"
+        now_t = time.time()
+        cached_item = HISTORY_CACHE.get(cache_k)
+        if cached_item and (now_t - cached_item["ts"] < HISTORY_CACHE_TTL):
+            res = dict(cached_item["payload"])
+            res["sentiment"] = SENTIMENT_CACHE
+            res["news"] = NEWS_CACHE
+            res["cached"] = True
+            return res
+
+        om = parse_option_key(symbol); is_mcx = (om["underlying"] if om else symbol.replace("EQ_","")) in MCX_SYMBOLS
         vx = SENTIMENT_CACHE["vix"]
         cs = fetch_angel_candles_sync(symbol, viv) if ANGEL_CONFIG["connected"] else []
         if len(cs) < 8:
@@ -1395,7 +1405,16 @@ def get_history(symbol: str = "", interval: str = "5m"):
             OHLC_HISTORY[symbol] = cs[-55:]
             LATEST_METRICS[symbol] = adaptive_analysis_score(symbol, cs[-35:-1], cs[-1], bool(om), is_mcx, 0.0, get_ist_now())
         is_o, st_m = check_market_open(symbol)
-        return {"symbol":symbol,"market_open":is_o,"status":st_m,"india_vix":vx,"sentiment":SENTIMENT_CACHE,"news":NEWS_CACHE,"metrics":LATEST_METRICS.get(symbol,{}),"candles":cs[-120:]}
+        payload = {
+            "symbol":symbol,"market_open":is_o,"status":st_m,"india_vix":vx,
+            "sentiment":SENTIMENT_CACHE,"news":NEWS_CACHE,
+            "metrics":LATEST_METRICS.get(symbol,{}),"candles":cs[-120:],"cached":False
+        }
+        if cs:
+            if len(HISTORY_CACHE) > 80:
+                HISTORY_CACHE.clear()
+            HISTORY_CACHE[cache_k] = {"ts": now_t, "payload": payload}
+        return payload
     except Exception as e:
         return {"symbol":symbol,"candles":[],"error":str(e)}
 

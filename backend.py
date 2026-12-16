@@ -10,12 +10,16 @@ try:
 except ImportError:
     pyotp = None
 
-app = FastAPI(title="HKY-AI v28.2 Pro — Hybrid Angel One Live Data + Groww Execution Engine")
+app = FastAPI(title="HKY-AI v29 Sniper — Hybrid Angel One Live Data + Groww Execution Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STATE_FILE = "/tmp/hky_ai_v27_state.json"
 ANGEL_TOKEN_CACHE_FILE = "/tmp/hky_angel_tokens.json"
+
+MAX_CONCURRENT_TRADES = 2
+MAX_DAILY_TRADES = 8
+SYMBOL_COOLDOWN_SEC = 1200  # 20-minute cooldown per symbol
 
 MCX_SYMBOLS = {"CRUDEOILM", "NATGASMINI", "GOLDGUINEA", "SILVERMIC", "ALUMINI"}
 NSE_FNO_UNIVERSE = [
@@ -51,8 +55,8 @@ DATED_HOLIDAYS = {
 TG_CONFIG = {
     "token": os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
     "chat_id": os.getenv("TELEGRAM_CHAT_ID", "").strip(),
-    "min_score": int(os.getenv("MIN_CONFLUENCE_SCORE", "76")),
-    "mcx_min_score": int(os.getenv("MCX_CONFLUENCE_SCORE", "74")),
+    "min_score": int(os.getenv("MIN_CONFLUENCE_SCORE", "84")),
+    "mcx_min_score": int(os.getenv("MCX_CONFLUENCE_SCORE", "80")),
     "mcx_after_close_only": True,
     "capital": float(os.getenv("TRADING_CAPITAL", "100000")),
     "max_trade_cap": float(os.getenv("MAX_TRADE_CAP", "25000")),
@@ -89,7 +93,11 @@ ANGEL_INDEX_TOKENS = {
 }
 ANGEL_SCRIP_MAP = {"date": "", "by_key": {}, "by_exch_token": {}, "loading": False}
 
-DAILY_RISK = {"date":"","realized_pnl":0.0,"shadow_pnl":0.0,"charges_paid":0.0,"loss_streak":0,"cooldown_until":0,"halted":False,"halt_reason":""}
+DAILY_RISK = {
+    "date": "", "realized_pnl": 0.0, "live_unrealized": 0.0, "shadow_pnl": 0.0,
+    "charges_paid": 0.0, "trades_taken": 0, "loss_streak": 0,
+    "cooldown_until": 0, "halted": False, "halt_reason": ""
+}
 CLOSED_AUDIT_LOG = []
 SENTIMENT_CACHE = {"updated_at":0.0,"score":0,"label":"NEUTRAL","vix":15.0,"usdinr":93.0,"crude":90.0,"pcr_nifty":0.90,"vol_pcr_nifty":1.0}
 NEWS_CACHE = {"updated_at":0.0,"score":0,"bias":"NEUTRAL","headline":"Monitoring live market feeds","items":[]}
@@ -108,8 +116,8 @@ BEAR_NEWS_WORDS = ("crash","slump","plunge","sell-off","selloff","tumble","rate 
 class ConfigPayload(BaseModel):
     token: str = ""
     chat_id: str = ""
-    min_score: int = 76
-    mcx_min_score: int = 74
+    min_score: int = 84
+    mcx_min_score: int = 80
     mcx_after_close_only: bool = True
     angel_api_key: str = ""
     angel_client_id: str = ""
@@ -175,13 +183,42 @@ def load_runtime_state():
         pass
 
 
-def check_daily_risk_guard(ist_now: datetime) -> bool:
+def get_live_unrealized_pnl(prices: dict = None) -> float:
+    total = 0.0
+    for sym, pos in SERVER_POSITIONS.items():
+        if pos.get("is_shadow"):
+            continue
+        ltp = (prices.get(sym) if prices else None) or pos.get("ltp", pos["entry"])
+        pts = (pos["entry"] - ltp) if pos["action"] == "SHORT" else (ltp - pos["entry"])
+        total += pts * pos.get("mult", 1)
+    return round(total, 2)
+
+
+def get_active_executed_count() -> int:
+    return sum(1 for p in SERVER_POSITIONS.values() if not p.get("is_shadow"))
+
+
+def check_daily_risk_guard(ist_now: datetime, prices: dict = None) -> bool:
     today = ist_now.strftime("%Y-%m-%d")
     if DAILY_RISK["date"] != today:
-        DAILY_RISK.update({"date":today,"realized_pnl":0.0,"shadow_pnl":0.0,"charges_paid":0.0,"loss_streak":0,"cooldown_until":0,"halted":False,"halt_reason":""})
+        DAILY_RISK.update({
+            "date": today, "realized_pnl": 0.0, "live_unrealized": 0.0, "shadow_pnl": 0.0,
+            "charges_paid": 0.0, "trades_taken": 0, "loss_streak": 0,
+            "cooldown_until": 0, "halted": False, "halt_reason": ""
+        })
         persist_runtime_state()
-    if DAILY_RISK["realized_pnl"] >= 0:
-        DAILY_RISK["halted"], DAILY_RISK["halt_reason"], DAILY_RISK["cooldown_until"] = False, "", 0
+    live_unrl = get_live_unrealized_pnl(prices)
+    DAILY_RISK["live_unrealized"] = live_unrl
+    combined_today = round(DAILY_RISK["realized_pnl"] + live_unrl, 2)
+    if combined_today <= -abs(TG_CONFIG["daily_max_loss"]):
+        DAILY_RISK["halted"] = True
+        DAILY_RISK["halt_reason"] = f"Live Drawdown Guard (₹{combined_today:,.0f})"
+        persist_runtime_state()
+        return False
+    if DAILY_RISK.get("trades_taken", 0) >= MAX_DAILY_TRADES:
+        return False
+    if get_active_executed_count() >= MAX_CONCURRENT_TRADES:
+        return False
     if time.time() < DAILY_RISK.get("cooldown_until", 0):
         return False
     return not DAILY_RISK["halted"]
@@ -652,18 +689,23 @@ def to_groww_symbol(opt_meta: dict):
     exch = "BSE" if opt_meta["underlying"] in ("SENSEX","BANKEX") else "NSE"
     return f"{exch}_{opt_meta['underlying']}{opt_meta['expiry'].replace(' ','').upper()}{int(opt_meta['strike'])}{opt_meta['opt_type']}"
 
-def evaluate_capital_and_sizing(sym: str, seg: str, price: float, ist_now: datetime, is_otm_lotto: bool = False):
+def evaluate_capital_and_sizing(sym: str, seg: str, price: float, ist_now: datetime, sl_dist: float = 0.0, is_otm_lotto: bool = False):
     net_acc = max(1000.0, TG_CONFIG["capital"] + DAILY_RISK["realized_pnl"])
     pct_map = {"FNO":TG_CONFIG["fno_pct"],"EQ":TG_CONFIG["eq_pct"],"MCX":TG_CONFIG["mcx_pct"]}
     seg_pool = net_acc * (pct_map.get(seg, 25.0) / 100.0)
     total_used = sum(p.get("capital_used",0.0) for p in SERVER_POSITIONS.values() if not p.get("is_shadow"))
     seg_used = sum(p.get("capital_used",0.0) for p in SERVER_POSITIONS.values() if not p.get("is_shadow") and p.get("segment") == seg)
     free_seg = round(max(0.0, min(max(0.0, net_acc - total_used), seg_pool - seg_used)), 2)
+    max_risk_per_trade = max(1000.0, abs(TG_CONFIG["daily_max_loss"]) * 0.42)  # Cap single-trade risk (~₹1,470 on ₹3,500 limit)
+
     if seg == "FNO":
         opt = parse_option_key(sym); lot = get_lot_size(opt["underlying"], ist_now) if opt else 65
         unit_cost = round(price * lot, 2)
         budget = min(max(4500.0 if is_otm_lotto else TG_CONFIG["max_trade_cap"], unit_cost), free_seg)
         lots = max(1, int(budget // max(unit_cost, 1.0))) if free_seg >= unit_cost else 1
+        if sl_dist > 0 and (sl_dist * lot) > 0:
+            risk_lots = max(1, int(max_risk_per_trade // (sl_dist * lot)))
+            lots = min(lots, risk_lots)
         req_cap, qty, mult = round(unit_cost * lots, 2), lots * lot, lots * lot
     elif seg == "MCX":
         unit_cost = float(MCX_MARGINS.get(sym, 20000))
@@ -672,6 +714,8 @@ def evaluate_capital_and_sizing(sym: str, seg: str, price: float, ist_now: datet
         req_cap, qty, mult = round(unit_cost * lots, 2), lots, MCX_MULTIPLIERS.get(sym, 1) * lots
     else:
         qty = max(1, int(min(TG_CONFIG["max_trade_cap"], max(free_seg, price)) // max(price, 1.0)))
+        if sl_dist > 0:
+            qty = min(qty, max(1, int(max_risk_per_trade // sl_dist)))
         req_cap, mult = round(price * qty, 2), qty
     approved = (free_seg + 1.0) >= req_cap
     return {"approved":approved,"req_cap":req_cap,"avail_cap":free_seg,"qty":qty,"mult":mult,"reject_reason":"" if approved else f"Insufficient funds: Required ₹{int(req_cap):,} • Available ₹{int(free_seg):,}"}
@@ -901,7 +945,7 @@ def compute_volume_dynamics(bars: list):
     for i in range(1,len(bars)): obv.append(obv[-1] + (vols[i] if bars[i]["close"]>bars[i-1]["close"] else (-vols[i] if bars[i]["close"]<bars[i-1]["close"] else 0.0)))
     sl = obv[-1]-obv[-5] if len(obv)>=5 else 0.0
     exh = (bars[-1]["close"]>=max(b["high"] for b in bars[-10:-1])*0.999 or bars[-1]["close"]<=min(b["low"] for b in bars[-10:-1])*1.001) and (vr<0.68)
-    return {"vol_ratio":vr,"exhaustion":exh,"vol_surge":vr>=1.25,"obv_bias":"BULLISH" if sl>0 else ("BEARISH" if sl<0 else "NEUTRAL")}
+    return {"vol_ratio":vr,"exhaustion":exh,"vol_surge":vr>=1.30,"obv_bias":"BULLISH" if sl>0 else ("BEARISH" if sl<0 else "NEUTRAL")}
 
 def compute_sr_and_roadmap(bars: list, ltp: float) -> dict:
     if len(bars) < 6:
@@ -977,6 +1021,19 @@ def seed_symbol_history_sync(sym: str):
     except Exception:
         pass
 
+def spot_confirms_option(sym: str) -> bool:
+    om = parse_option_key(sym)
+    if not om:
+        return True
+    u = om["underlying"]
+    u_key = u if u in ("NIFTY", "BANKNIFTY", "SENSEX") else f"EQ_{u}"
+    um = LATEST_METRICS.get(u_key)
+    if not um:
+        return True
+    if om["opt_type"] == "CE":
+        return (um.get("bull_score", 0) >= um.get("bear_score", 0)) and um.get("supertrend") != "BEARISH" and um.get("htf_trend") != "BEARISH"
+    return (um.get("bear_score", 0) >= um.get("bull_score", 0)) and um.get("supertrend") != "BULLISH" and um.get("htf_trend") != "BULLISH"
+
 def adaptive_analysis_score(sym: str, hist: list, live_c: dict, is_opt: bool, is_mcx: bool, vel_2m: float, ist_now: datetime, greeks: dict = None):
     bars = hist + [live_c]; closes, ltp = [c["close"] for c in bars], live_c["close"]
     e9, e21 = round(compute_ema(closes[-9:],9),2), round(compute_ema(closes[-21:],21),2)
@@ -988,39 +1045,42 @@ def adaptive_analysis_score(sym: str, hist: list, live_c: dict, is_opt: bool, is
     sr = compute_sr_and_roadmap(bars, ltp)
 
     sup_lvl, res_lvl = sr["s1"], sr["r1"]
-    near_support = (sup_lvl <= ltp <= sup_lvl + 1.2 * atr) and (live_c["close"] > live_c["open"])
-    near_resistance = (res_lvl - 1.2 * atr <= ltp <= res_lvl) and (live_c["close"] < live_c["open"])
+    near_support = (sup_lvl <= ltp <= sup_lvl + 1.1 * atr) and (live_c["close"] > live_c["open"])
+    near_resistance = (res_lvl - 1.1 * atr <= ltp <= res_lvl) and (live_c["close"] < live_c["open"])
     res_breakout = (ltp > res_lvl or ltp > sr["orb_high"]) and vd["vol_surge"]
     sup_breakdown = (ltp < sup_lvl or ltp < sr["orb_low"]) and vd["vol_surge"]
 
     body = live_c["close"] - live_c["open"]
-    spike = (is_opt and vel_2m >= 4.5) or (not is_opt and abs(vel_2m) >= 0.45)
+    spike = (is_opt and vel_2m >= 5.0) or (not is_opt and abs(vel_2m) >= 0.55)
     om = parse_option_key(sym)
     is_otm = bool(om and days_to_expiry(om["expiry"], ist_now) <= 1.0 and 10.0 <= ltp <= 45.0 and abs((greeks or {}).get("delta", 0.5)) < 0.30)
-    dok = True if is_otm else ((0.30 <= abs(greeks.get("delta", 0.5)) <= 0.78) if (is_opt and greeks) else True)
+    dok = True if is_otm else ((0.35 <= abs(greeks.get("delta", 0.5)) <= 0.78) if (is_opt and greeks) else True)
 
     macro_sc = SENTIMENT_CACHE.get("score", 0) + (NEWS_CACHE.get("score", 0) // 2)
     pcr = SENTIMENT_CACHE.get("pcr_nifty", 0.90)
-    bull_veto = (macro_sc <= -35) and (ltp < vwap)
-    bear_veto = (macro_sc >= 35) and (ltp > vwap)
-    trend_ok = (adx >= 22.0) or near_support or near_resistance or spike
+    bull_veto = (macro_sc <= -30) and (ltp < vwap)
+    bear_veto = (macro_sc >= 30) and (ltp > vwap)
+    trend_ok = (adx >= 24.0) or ((near_support or near_resistance) and vd["vol_surge"]) or spike
 
-    bw = (0.18 if (htf15=="BULLISH" and htf1h!="BEARISH") else 0.0) + (0.16 if (ltp>e9 and e9>=e21*0.999) else 0.0) + (0.16 if ltp>=vwap else 0.0) + (0.12 if st_b=="BULLISH" else 0.0) + (0.14 if (near_support or res_breakout) else 0.0) + (0.14 if (vd["vol_surge"] or vd["obv_bias"]=="BULLISH") else 0.0) + (0.10 if (50<=r14<=82 and pcr>=0.80 and dok) else 0.0)
-    sw = (0.18 if (htf15=="BEARISH" and htf1h!="BULLISH") else 0.0) + (0.16 if (ltp<e9 and e9<=e21*1.001) else 0.0) + (0.16 if ltp<=vwap else 0.0) + (0.12 if st_b=="BEARISH" else 0.0) + (0.14 if (near_resistance or sup_breakdown) else 0.0) + (0.14 if (vd["vol_surge"] or vd["obv_bias"]=="BEARISH") else 0.0) + (0.10 if (18<=r14<=50 and dok) else 0.0)
+    bw = (0.20 if (htf15=="BULLISH" and htf1h!="BEARISH") else 0.0) + (0.16 if (ltp>e9 and e9>=e21) else 0.0) + (0.16 if ltp>=vwap else 0.0) + (0.12 if st_b=="BULLISH" else 0.0) + (0.14 if (near_support or res_breakout) else 0.0) + (0.12 if (vd["vol_surge"] or vd["obv_bias"]=="BULLISH") else 0.0) + (0.10 if (52<=r14<=78 and pcr>=0.82 and dok) else 0.0)
+    sw = (0.20 if (htf15=="BEARISH" and htf1h!="BULLISH") else 0.0) + (0.16 if (ltp<e9 and e9<=e21) else 0.0) + (0.16 if ltp<=vwap else 0.0) + (0.12 if st_b=="BEARISH" else 0.0) + (0.14 if (near_resistance or sup_breakdown) else 0.0) + (0.12 if (vd["vol_surge"] or vd["obv_bias"]=="BEARISH") else 0.0) + (0.10 if (22<=r14<=48 and dok) else 0.0)
 
     if vd["exhaustion"] or not trend_ok:
-        bw *= 0.65; sw *= 0.65
-    if bull_veto: bw *= 0.60
-    if bear_veto: sw *= 0.60
+        bw *= 0.55; sw *= 0.55
+    if bull_veto: bw *= 0.55
+    if bear_veto: sw *= 0.55
 
     bsc, ssc = min(99, int(round(bw*100))), min(99, int(round(sw*100)))
-    eatr = round(max(atr, ltp*(0.05 if is_opt else 0.0045)), 2)
-    setup_tag = "Support Bounce" if near_support else ("Resistance/ORB Breakout" if res_breakout else ("Resistance Reject" if near_resistance else ("Support/ORB Breakdown" if sup_breakdown else "MTF Trend")))
+    eatr = round(max(atr, ltp*(0.045 if is_opt else 0.004)), 2)
+    # Tighter SL + Asymmetric 2:1 Target for v29 Sniper
+    sl_d = round(min(ltp*(0.11 if is_opt else 0.009), max(eatr*(1.35 if is_opt else 1.25), ltp*(0.08 if is_opt else 0.006))), 2)
+    t1_d = round(max(sl_d * 1.9, ltp*(0.18 if is_opt else 0.014)), 2)
+    setup_tag = "Support Bounce" if near_support else ("Resistance/ORB Breakout" if res_breakout else ("Resistance Reject" if near_resistance else ("Support/ORB Breakdown" if sup_breakdown else "Sniper MTF")))
     pat = f"{'[OTM] ' if is_otm else ''}[ADX {adx} • Vol {vd['vol_ratio']}x] {setup_tag}"
 
-    return {"atr":eatr,"adx":adx,"rsi":r14,"vwap":vwap,"supertrend":st_b,"htf_trend":htf15,"htf1h":htf1h,"vel_2m":vel_2m,"vol_ratio":vd["vol_ratio"],"vol_exhaustion":vd["exhaustion"],"obv_bias":vd["obv_bias"],"sr":sr,"score":max(bsc,ssc),"bull_score":bsc,"bear_score":ssc,"delta_ok":dok,"is_otm_lotto":is_otm,"pattern":pat,"body":body,"sl_dist":round(max(eatr*(1.8 if is_opt else 1.5), ltp*(0.12 if is_opt else 0.008)),2),"t1_dist":round(max(eatr*2.2, ltp*(0.14 if is_opt else 0.012)),2),"greeks":greeks or {}}
+    return {"atr":eatr,"adx":adx,"rsi":r14,"vwap":vwap,"supertrend":st_b,"htf_trend":htf15,"htf1h":htf1h,"vel_2m":vel_2m,"vol_ratio":vd["vol_ratio"],"vol_exhaustion":vd["exhaustion"],"obv_bias":vd["obv_bias"],"sr":sr,"score":max(bsc,ssc),"bull_score":bsc,"bear_score":ssc,"delta_ok":dok,"is_otm_lotto":is_otm,"pattern":pat,"body":body,"sl_dist":sl_d,"t1_dist":t1_d,"greeks":greeks or {}}
 
-def evaluate_signal(sym: str, ltp: float, vol: float, now_sec: int, ist_now: datetime, greeks: dict = None, price_source: str = ""):
+def evaluate_signal(sym: str, ltp: float, vol: float, now_sec: int, ist_now: datetime, greeks: dict = None, price_source: str = "", prices: dict = None):
     is_mcx, is_opt = sym in MCX_SYMBOLS, sym.startswith("OPT|")
     vel_2m, bucket = record_tick_velocity(sym, ltp, now_sec), now_sec - (now_sec % 300)
     prev_c, eff_vol = CANDLE_BUFFERS.get(sym), max(float(vol or 0), 1.0)
@@ -1039,34 +1099,36 @@ def evaluate_signal(sym: str, ltp: float, vol: float, now_sec: int, ist_now: dat
         return candle, None
     nn = adaptive_analysis_score(sym, hist, candle, is_opt, is_mcx, vel_2m, ist_now, greeks)
     LATEST_METRICS[sym] = nn
-    if not check_daily_risk_guard(ist_now):
+    if not check_daily_risk_guard(ist_now, prices):
         return candle, None
     cur_min = ist_now.hour * 60 + ist_now.minute
-    if not is_mcx and (cur_min < (9*60+30) or cur_min >= (14*60+55)):
+    if not is_mcx and (cur_min < (9*60+30) or cur_min >= (14*60+45)):
         return candle, None
     if is_mcx and not is_mcx_evening_window(ist_now):
         return candle, None
-    if is_opt and ltp < 10.0:
+    if is_opt and ltp < 15.0:
         return candle, None
-    if nn["is_otm_lotto"] and cur_min >= (13*60+30) and nn["adx"] < 28.0:
+    if is_opt and not spot_confirms_option(sym):
+        return candle, None
+    if nn["is_otm_lotto"] and cur_min >= (13*60+30) and nn["adx"] < 30.0:
         return candle, None
     th = TG_CONFIG["mcx_min_score"] if is_mcx else TG_CONFIG["min_score"]
-    if not is_mcx and (12*60+30) <= cur_min <= (13*60+45):
-        th = min(92, th + 4)
-    if (now_sec - LAST_SIGNAL_TS.get(sym, 0)) < 300 or not nn["delta_ok"] or nn["vol_exhaustion"]:
+    if not is_mcx and (12*60+15) <= cur_min <= (13*60+45):
+        th = min(94, th + 5)
+    if (now_sec - LAST_SIGNAL_TS.get(sym, 0)) < SYMBOL_COOLDOWN_SEC or not nn["delta_ok"] or nn["vol_exhaustion"] or nn["adx"] < 24.0:
         return candle, None
     sig = None
-    if nn["bull_score"] >= th and nn["body"] >= 0:
-        sig = {"symbol":sym,"segment":"MCX" if is_mcx else ("FNO" if is_opt else "EQ"),"name":format_display_name(sym),"action":"BUY","price":ltp,"price_source":price_source,"sl":round(max(1.0,ltp-nn["sl_dist"]),2),"target":round(ltp+nn["t1_dist"],2),"atr":nn["atr"],"rsi":nn["rsi"],"vwap":nn["vwap"],"supertrend":nn["supertrend"],"htf_trend":nn["htf_trend"],"vel_2m":vel_2m,"vol_ratio":nn["vol_ratio"],"obv_bias":nn["obv_bias"],"sr":nn["sr"],"score":nn["bull_score"],"is_otm_lotto":nn["is_otm_lotto"],"pattern":nn["pattern"],"greeks":greeks or {},"time":bucket}
+    if nn["bull_score"] >= th and nn["body"] > 0:
+        sig = {"symbol":sym,"segment":"MCX" if is_mcx else ("FNO" if is_opt else "EQ"),"name":format_display_name(sym),"action":"BUY","price":ltp,"price_source":price_source,"sl":round(max(1.0,ltp-nn["sl_dist"]),2),"target":round(ltp+nn["t1_dist"],2),"sl_dist":nn["sl_dist"],"atr":nn["atr"],"rsi":nn["rsi"],"vwap":nn["vwap"],"supertrend":nn["supertrend"],"htf_trend":nn["htf_trend"],"vel_2m":vel_2m,"vol_ratio":nn["vol_ratio"],"obv_bias":nn["obv_bias"],"sr":nn["sr"],"score":nn["bull_score"],"is_otm_lotto":nn["is_otm_lotto"],"pattern":nn["pattern"],"greeks":greeks or {},"time":bucket}
         LAST_SIGNAL_TS[sym] = now_sec
-    elif nn["bear_score"] >= th and nn["body"] <= 0 and not is_opt:
-        sig = {"symbol":sym,"segment":"MCX" if is_mcx else "EQ","name":format_display_name(sym),"action":"SHORT","price":ltp,"price_source":price_source,"sl":round(ltp+nn["sl_dist"],2),"target":round(max(1.0,ltp-nn["t1_dist"]),2),"atr":nn["atr"],"rsi":nn["rsi"],"vwap":nn["vwap"],"supertrend":nn["supertrend"],"htf_trend":nn["htf_trend"],"vel_2m":vel_2m,"vol_ratio":nn["vol_ratio"],"obv_bias":nn["obv_bias"],"sr":nn["sr"],"score":nn["bear_score"],"is_otm_lotto":False,"pattern":nn["pattern"],"greeks":{},"time":bucket}
+    elif nn["bear_score"] >= th and nn["body"] < 0 and not is_opt:
+        sig = {"symbol":sym,"segment":"MCX" if is_mcx else "EQ","name":format_display_name(sym),"action":"SHORT","price":ltp,"price_source":price_source,"sl":round(ltp+nn["sl_dist"],2),"target":round(max(1.0,ltp-nn["t1_dist"]),2),"sl_dist":nn["sl_dist"],"atr":nn["atr"],"rsi":nn["rsi"],"vwap":nn["vwap"],"supertrend":nn["supertrend"],"htf_trend":nn["htf_trend"],"vel_2m":vel_2m,"vol_ratio":nn["vol_ratio"],"obv_bias":nn["obv_bias"],"sr":nn["sr"],"score":nn["bear_score"],"is_otm_lotto":False,"pattern":nn["pattern"],"greeks":{},"time":bucket}
         LAST_SIGNAL_TS[sym] = now_sec
     return candle, sig
 
-def build_telegram_card(sig: dict, time_str: str, prefix: str = "HKY-AI v28.2 SIGNAL", sizing: dict = None):
+def build_telegram_card(sig: dict, time_str: str, prefix: str = "HKY-AI v29 SNIPER", sizing: dict = None):
     hdr = "⚡ F&O OPTIONS" if sig["segment"]=="FNO" else ("🪙 MCX COMMODITIES" if sig["segment"]=="MCX" else "📈 NSE EQUITY")
-    sl_txt = (f"✅ <b>EXECUTED</b> • ₹{int(sizing['req_cap']):,}\n" if sizing["approved"] else f"⚠️ <b>REJECTED</b> ({sizing['reject_reason']})\n") if sizing else ""
+    sl_txt = (f"✅ <b>EXECUTED</b> • ₹{int(sizing['req_cap']):,} ({DAILY_RISK.get('trades_taken',0)}/{MAX_DAILY_TRADES})\n" if sizing["approved"] else f"⚠️ <b>REJECTED</b> ({sizing['reject_reason']})\n") if sizing else ""
     src_txt = f"📡 Feed: <b>{sig.get('price_source','ANGEL LIVE')}</b>\n"
     sr = sig.get("sr") or {}
     sr_txt = f"🧱 S1 ₹{sr.get('s1','—')} | R1 ₹{sr.get('r1','—')}\n" if sr else ""
@@ -1093,6 +1155,8 @@ def finalize_audit_entry(pos: dict, exit_px: float, pts: float, gain_pct: float,
         "time": ist_now.strftime("%I:%M:%S %p"),
         "entry_time": pos.get("exec_time_ist", ""),
         "exit_time": ist_now.strftime("%I:%M:%S %p IST"),
+        "entry_ts": int(pos.get("entry_ts", int(time.time()))),
+        "exit_ts": int(time.time()),
         "price_source": pos.get("price_source", "ANGEL LIVE"),
         "symbol": pos["symbol"], "segment": pos["segment"], "name": pos["name"],
         "action": pos["action"], "status": "REJECTED" if shd else "EXECUTED",
@@ -1107,17 +1171,18 @@ def finalize_audit_entry(pos: dict, exit_px: float, pts: float, gain_pct: float,
 
 async def manage_server_positions(prices: dict, signals: list):
     ist = get_ist_now(); cur_min, today_str, time_str = ist.hour*60+ist.minute, ist.strftime("%Y-%m-%d"), ist.strftime("%I:%M:%S %p IST")
-    can_open = check_daily_risk_guard(ist)
     for sig in signals:
         sym = sig["symbol"]
-        if not can_open or sym in SERVER_POSITIONS:
+        if not check_daily_risk_guard(ist, prices) or sym in SERVER_POSITIONS:
             continue
         is_mcx = sym in MCX_SYMBOLS
-        if (is_mcx and not is_mcx_evening_window(ist)) or (not is_mcx and (cur_min < 9*60+30 or cur_min >= 14*60+55)):
+        if (is_mcx and not is_mcx_evening_window(ist)) or (not is_mcx and (cur_min < 9*60+30 or cur_min >= 14*60+45)):
             continue
-        sizing = evaluate_capital_and_sizing(sym, sig["segment"], sig["price"], ist, bool(sig.get("is_otm_lotto")))
+        sizing = evaluate_capital_and_sizing(sym, sig["segment"], sig["price"], ist, float(sig.get("sl_dist", 0.0)), bool(sig.get("is_otm_lotto")))
         is_shd = not sizing["approved"]
         order_res = {"status":"REJECTED_INSUFFICIENT_FUNDS"} if is_shd else await asyncio.to_thread(place_groww_order_sync, sym, "BUY" if sig["action"]=="BUY" else "SELL", sig["price"], sizing["qty"])
+        if not is_shd:
+            DAILY_RISK["trades_taken"] = int(DAILY_RISK.get("trades_taken", 0)) + 1
         SERVER_POSITIONS[sym] = {
             "symbol":sym,"segment":sig["segment"],"name":sig["name"],"action":sig["action"],
             "entry":sig["price"],"peak":sig["price"],"ltp":sig["price"],"entry_date":today_str,
@@ -1126,11 +1191,11 @@ async def manage_server_positions(prices: dict, signals: list):
             "required_cap":sizing["req_cap"],"avail_cap":sizing["avail_cap"],"is_shadow":is_shd,
             "status":"REJECTED" if is_shd else "EXECUTED","reject_reason":sizing["reject_reason"],
             "sl":sig["sl"],"target":sig["target"],"atr":sig["atr"],"rsi":sig.get("rsi",55),
-            "score":sig.get("score",76),"pattern":sig.get("pattern","AI Signal"),
-            "mfe":0.0,"mae":0.0,"floor_stage":0,"runner_mode":False,"sl_breaches":0,"order_status":order_res.get("status","PAPER")
+            "score":sig.get("score",84),"pattern":sig.get("pattern","Sniper Signal"),
+            "mfe":0.0,"mae":0.0,"floor_stage":0,"runner_mode":False,"order_status":order_res.get("status","PAPER")
         }
         persist_runtime_state()
-        await notify_telegram(build_telegram_card(sig, time_str, "REJECTED — SHADOW" if is_shd else f"HKY-AI v28.2 {sig['action']}", sizing))
+        await notify_telegram(build_telegram_card(sig, time_str, "REJECTED — SHADOW" if is_shd else f"HKY-AI v29 {sig['action']}", sizing))
 
     for sym in list(SERVER_POSITIONS.keys()):
         pos = SERVER_POSITIONS[sym]
@@ -1141,6 +1206,7 @@ async def manage_server_positions(prices: dict, signals: list):
         pos["mfe"] = round(max(float(pos.get("mfe", upnl)), upnl), 2)
         pos["mae"] = round(min(float(pos.get("mae", upnl)), upnl), 2)
         gpct, tpfx = round((pts/max(pos["entry"],0.1))*100.0, 2), ("[SHADOW] " if is_shd else "")
+
         if ((not is_mcx) and (cur_min >= 15*60+15 or pos["entry_date"] != today_str)) or (is_mcx and (cur_min >= 23*60+40 or pos["entry_date"] != today_str)):
             if not is_shd: await asyncio.to_thread(place_groww_order_sync, sym, "BUY" if is_sh else "SELL", ltp, pos.get("qty",1))
             del SERVER_POSITIONS[sym]; finalize_audit_entry(pos, ltp, pts, gpct, "PRE-CLOSE SQUARE-OFF", ist)
@@ -1148,28 +1214,30 @@ async def manage_server_positions(prices: dict, signals: list):
             continue
         if sym not in prices:
             continue
+
         pos["peak"] = min(pos["peak"], ltp) if is_sh else max(pos["peak"], ltp)
         ppts, nn = abs(pos["peak"]-pos["entry"]), LATEST_METRICS.get(sym, {}); ppct = (ppts/max(pos["entry"],0.1))*100.0
-        be_th, fl1_th, fl1_lk, fl2_th, fl2_lk = (5.0,10.0,6.0,15.0,10.5) if is_opt else (0.50,1.00,0.60,1.60,1.10)
-        if pos["floor_stage"] < 1 and gpct >= be_th: pos["floor_stage"], pos["sl_breaches"], pos["sl"] = 1, 0, round(pos["entry"]*(0.996 if is_sh else 1.004), 2); persist_runtime_state()
-        if pos["floor_stage"] < 2 and gpct >= fl1_th: pos["floor_stage"], pos["sl_breaches"], pos["sl"] = 2, 0, round(pos["entry"]*(1-fl1_lk/100.0 if is_sh else 1+fl1_lk/100.0), 2); persist_runtime_state()
-        if pos["floor_stage"] < 3 and gpct >= fl2_th: pos["floor_stage"], pos["runner_mode"], pos["sl_breaches"], pos["sl"] = 3, True, 0, round(pos["entry"]*(1-fl2_lk/100.0 if is_sh else 1+fl2_lk/100.0), 2); persist_runtime_state()
+        be_th, fl1_th, fl1_lk, fl2_th, fl2_lk = (6.0,12.0,7.0,18.0,12.0) if is_opt else (0.55,1.10,0.65,1.75,1.20)
+        if pos["floor_stage"] < 1 and gpct >= be_th: pos["floor_stage"], pos["sl"] = 1, round(pos["entry"]*(0.996 if is_sh else 1.004), 2); persist_runtime_state()
+        if pos["floor_stage"] < 2 and gpct >= fl1_th: pos["floor_stage"], pos["sl"] = 2, round(pos["entry"]*(1-fl1_lk/100.0 if is_sh else 1+fl1_lk/100.0), 2); persist_runtime_state()
+        if pos["floor_stage"] < 3 and gpct >= fl2_th: pos["floor_stage"], pos["runner_mode"], pos["sl"] = 3, True, round(pos["entry"]*(1-fl2_lk/100.0 if is_sh else 1+fl2_lk/100.0), 2); persist_runtime_state()
         if pos["runner_mode"]:
             nsl = round(pos["entry"]+ppts*0.85, 2) if (is_opt and ppct>=80.0) else (round(pos["entry"]+ppts*0.75, 2) if (is_opt and ppct>=35.0) else round(pos["peak"]*(1+(0.06 if is_opt else 0.007) if is_sh else 1-(0.06 if is_opt else 0.007)), 2))
             if (not is_sh and nsl > pos["sl"]) or (is_sh and nsl < pos["sl"]): pos["sl"] = nsl
+
+        # INSTANT STOP-LOSS / PROFIT FLOOR EXIT (Zero 3-tick lag)
+        if (not is_sh and ltp <= pos["sl"]) or (is_sh and ltp >= pos["sl"]):
+            rsn = "PROFIT BOOKED (RUNNER)" if pos["runner_mode"] else ("PROFIT BOOKED (FLOOR)" if pos["floor_stage"]>=2 else ("BREAKEVEN EXIT" if pos["floor_stage"]==1 else "STOP-LOSS EXIT"))
+            if not is_shd: await asyncio.to_thread(place_groww_order_sync, sym, "BUY" if is_sh else "SELL", ltp, pos.get("qty",1))
+            del SERVER_POSITIONS[sym]; finalize_audit_entry(pos, ltp, pts, gpct, rsn, ist)
+            await notify_telegram(f"{'✅' if pts>=0 else '❌'} <b>{tpfx}{rsn}</b> • {pos['name']} ₹{pos['entry']}→₹{ltp} ({pts:+.2f}) • {time_str}")
+            continue
+
         rev = bool(nn and ((not is_sh and nn.get("htf_trend")=="BEARISH" and nn.get("supertrend")=="BEARISH" and ltp < nn.get("vwap",ltp)) or (is_sh and nn.get("htf_trend")=="BULLISH" and nn.get("supertrend")=="BULLISH" and ltp > nn.get("vwap",ltp))))
         if rev:
             if not is_shd: await asyncio.to_thread(place_groww_order_sync, sym, "BUY" if is_sh else "SELL", ltp, pos.get("qty",1))
             del SERVER_POSITIONS[sym]; finalize_audit_entry(pos, ltp, pts, gpct, "15M TREND REVERSAL", ist)
-            continue
-        if (not is_sh and ltp <= pos["sl"]) or (is_sh and ltp >= pos["sl"]):
-            pos["sl_breaches"] += 1
-            if pos["floor_stage"] > 0 or pos["sl_breaches"] >= 3:
-                rsn = "PROFIT BOOKED (RUNNER)" if pos["runner_mode"] else ("PROFIT BOOKED (FLOOR)" if pos["floor_stage"]>=2 else ("BREAKEVEN EXIT" if pos["floor_stage"]==1 else "STOP-LOSS EXIT"))
-                if not is_shd: await asyncio.to_thread(place_groww_order_sync, sym, "BUY" if is_sh else "SELL", ltp, pos.get("qty",1))
-                del SERVER_POSITIONS[sym]; finalize_audit_entry(pos, ltp, pts, gpct, rsn, ist)
-        else:
-            pos["sl_breaches"] = 0
+            await notify_telegram(f"🔄 <b>{tpfx}TREND REVERSAL EXIT</b> • {pos['name']} ₹{pos['entry']}→₹{ltp} ({pts:+.2f}) • {time_str}")
 
 def get_audit_summary():
     et, rt = [t for t in CLOSED_AUDIT_LOG if t["status"]=="EXECUTED"], [t for t in CLOSED_AUDIT_LOG if t["status"]=="REJECTED"]
@@ -1212,7 +1280,7 @@ async def run_scan_cycle(active_sym: str = ""):
             await asyncio.to_thread(seed_symbol_history_sync, sym)
         is_live_base = sym in angel_base_ltps and angel_base_ltps[sym] > 0
         vol_v = LAST_GOOD_VOLUMES.get(sym, volumes.get(sym, 100.0))
-        cndl, sig = evaluate_signal(sym, px, vol_v, now_sec, ist_now, None, "ANGEL LIVE" if is_live_base else "DELAYED")
+        cndl, sig = evaluate_signal(sym, px, vol_v, now_sec, ist_now, None, "ANGEL LIVE" if is_live_base else "DELAYED", prices)
         candles[sym] = cndl
         if sig and is_live_base and sym not in {"NIFTY","BANKNIFTY","SENSEX"}:
             signals.append(sig)
@@ -1245,11 +1313,13 @@ async def run_scan_cycle(active_sym: str = ""):
         else:
             oltp, p_src, is_broker_live = grk["price"], "ESTIMATE", False
         prices[ok] = oltp
-        oc, osig = evaluate_signal(ok, oltp, LAST_GOOD_VOLUMES.get(ok, volumes.get(u, 100.0)), now_sec, ist_now, grk, p_src)
+        oc, osig = evaluate_signal(ok, oltp, LAST_GOOD_VOLUMES.get(ok, volumes.get(u, 100.0)), now_sec, ist_now, grk, p_src, prices)
         candles[ok] = oc
         if osig and is_broker_live:
             signals.append(osig)
 
+    # Sort signals by highest confluence score so only the top A+ setups take the limited slots
+    signals.sort(key=lambda s: s.get("score", 0), reverse=True)
     await manage_server_positions(prices, signals)
     snap = {
         "type":"scan","time":now_sec,"vix":sentiment["vix"],"sentiment":sentiment,"news":news,
@@ -1286,11 +1356,11 @@ async def startup_event():
 @app.get("/ping")
 def health():
     return {
-        "status":"online","mode":"HKY_AI_PRO_V28_2_HYBRID",
+        "status":"online","mode":"HKY_AI_PRO_V29_SNIPER",
         "angel_connected":ANGEL_CONFIG["connected"],"angel_tokens_loaded":len(ANGEL_SCRIP_MAP["by_key"]),
         "angel_error":ANGEL_CONFIG["last_error"],
         "groww_ready":bool(GROWW_CONFIG["access_token"]),
-        "active_executed":sum(1 for p in SERVER_POSITIONS.values() if not p.get("is_shadow")),
+        "active_executed":get_active_executed_count(),
         "active_rejected_shadow":sum(1 for p in SERVER_POSITIONS.values() if p.get("is_shadow")),
         "daily_risk":DAILY_RISK,"ist_time":get_ist_now().strftime("%Y-%m-%d %H:%M:%S IST")
     }
@@ -1301,7 +1371,7 @@ def get_dryrun_audit():
 
 @app.post("/killswitch/reset")
 def reset_killswitch():
-    DAILY_RISK.update({"halted":False,"halt_reason":"","realized_pnl":0.0,"shadow_pnl":0.0,"charges_paid":0.0,"loss_streak":0,"cooldown_until":0})
+    DAILY_RISK.update({"halted":False,"halt_reason":"","realized_pnl":0.0,"live_unrealized":0.0,"shadow_pnl":0.0,"charges_paid":0.0,"trades_taken":0,"loss_streak":0,"cooldown_until":0})
     persist_runtime_state()
     return {"ok":True,"daily_risk":DAILY_RISK}
 
@@ -1368,7 +1438,7 @@ async def test_telegram(cfg: ConfigPayload):
     persist_runtime_state()
 
     astatus = "✅ Angel One LIVE" if angel_res.get("ok") else f"⏳ Angel One: {angel_res.get('error','Pending')}"
-    tg_res = await asyncio.to_thread(send_telegram_sync, f"🏛️ <b>HKY-AI v28.2 HYBRID ONLINE</b>\n📡 {astatus}\n🛡️ Mode: Dry-Run (100% Real-Price Guard)\n🕒 {get_ist_now().strftime('%I:%M:%S %p IST')}")
+    tg_res = await asyncio.to_thread(send_telegram_sync, f"🏛️ <b>HKY-AI v29 SNIPER ONLINE</b>\n📡 {astatus}\n🛡️ Max {MAX_CONCURRENT_TRADES} Open • Max {MAX_DAILY_TRADES}/Day • Instant SL\n🕒 {get_ist_now().strftime('%I:%M:%S %p IST')}")
     return {"ok": bool(tg_res.get("ok") or angel_res.get("ok")), "telegram": tg_res, "angel": angel_res}
 
 @app.get("/history")
@@ -1440,7 +1510,7 @@ async def live_stream(websocket: WebSocket):
                     for k in ("min_score","mcx_min_score"):
                         if tg.get(k): TG_CONFIG[k] = int(tg[k])
                     if "mcx_after_close_only" in tg: TG_CONFIG["mcx_after_close_only"] = bool(tg["mcx_after_close_only"])
-                    for k in ("capital","max_trade_cap","fno_pct","eq_pct","mcx_pct"):
+                    for k in ("capital","max_trade_cap","fno_pct","eq_pct","mcx_pct","daily_max_loss"):
                         if tg.get(k) is not None: TG_CONFIG[k] = float(tg[k])
                     if tg.get("angel_api_key"): ANGEL_CONFIG["api_key"] = str(tg["angel_api_key"]).strip()
                     if tg.get("angel_client_id"): ANGEL_CONFIG["client_id"] = str(tg["angel_client_id"]).strip()
